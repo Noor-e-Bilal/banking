@@ -1,51 +1,81 @@
-using Banking.Application.Abstractions;
-using Banking.Application.Services;
+using System.Text;
+using Banking.Api.Middleware;
+using Banking.Api.Workers;
+using Banking.Application.Feature1_Ledger;
+using Banking.Application.Feature2_ExternalTransfers;
+using Banking.Application.Feature3_DeviceAuth;
+using Banking.Domain.Common;
 using Banking.Infrastructure.Persistence;
+using Banking.Infrastructure.Rail;
 using Banking.Infrastructure.Repositories;
+using Banking.Infrastructure.Security;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
-var connStr = builder.Configuration.GetConnectionString("Postgres")
-    ?? "Host=localhost;Port=5432;Database=banking_db;Username=postgres;Password=postgrespassword";
+// 1. PostgreSQL + EF Core DbContext (with runtime immutability guards)
+var connectionString = builder.Configuration.GetConnectionString("BankingDb")!;
+builder.Services.AddDbContext<BankDbContext>(options => options.UseNpgsql(connectionString));
 
-builder.Services.AddDbContext<BankDbContext>(opts => opts.UseNpgsql(connStr));
+// 2. Unit of Work & Split Repositories
 builder.Services.AddScoped<IUnitOfWork, UnitOfWork>();
+
+// 3. Domain & Application Services
 builder.Services.AddScoped<InternalTransferService>();
+builder.Services.AddScoped<LedgerQueryService>();
+builder.Services.AddScoped<ExternalTransferService>();
+builder.Services.AddScoped<ReconciliationService>();
+builder.Services.AddScoped<DeviceAuthService>();
+
+// 4. Chaos Rail Simulator & Crypto Verifier
+builder.Services.AddSingleton<ChaosRailSimulator>();
+builder.Services.AddSingleton<IRailGatewayClient>(sp => sp.GetRequiredService<ChaosRailSimulator>());
+
+var jwtIssuer = builder.Configuration["Jwt:Issuer"]!;
+var jwtAudience = builder.Configuration["Jwt:Audience"]!;
+var jwtSigningKey = builder.Configuration["Jwt:SigningKey"]!;
+builder.Services.AddSingleton<ICryptoVerifier>(new EcdsaJwtCryptoVerifier(jwtSigningKey, jwtIssuer, jwtAudience));
+
+// 5. Stateless 5-Minute JWT Authentication (Zero Redis session lookup)
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = jwtIssuer,
+            ValidateAudience = true,
+            ValidAudience = jwtAudience,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSigningKey)),
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.FromSeconds(5)
+        };
+    });
+
+builder.Services.AddAuthorization();
+builder.Services.AddControllers();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen();
+
+// 6. Background Outbox Relay & Status Inquiry Workers
+builder.Services.AddHostedService<OutboxRelayHostedService>();
+builder.Services.AddHostedService<StatusInquiryHostedService>();
 
 var app = builder.Build();
 
-app.MapPost("/api/v1/transfers/internal", async (
-    HttpRequest httpReq,
-    InternalTransferRequestDto dto,
-    InternalTransferService service,
-    CancellationToken ct) =>
+app.UseMiddleware<DomainExceptionMiddleware>();
+
+if (app.Environment.IsDevelopment())
 {
-    if (!httpReq.Headers.TryGetValue("Idempotency-Key", out var idemKey) || string.IsNullOrWhiteSpace(idemKey))
-        return Results.BadRequest(new { error = "Idempotency-Key header is required." });
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
 
-    var result = await service.ExecuteAsync(new InternalTransferCommand(
-        idemKey!,
-        dto.SenderAccountId,
-        dto.ReceiverAccountId,
-        dto.FeeAccountId,
-        dto.AmountMinorUnits,
-        dto.FeeMinorUnits,
-        dto.Currency,
-        dto.Narrative), ct);
-
-    return Results.Ok(result);
-});
-
-app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapControllers();
 
 app.Run();
-
-public sealed record InternalTransferRequestDto(
-    Guid SenderAccountId,
-    Guid ReceiverAccountId,
-    Guid FeeAccountId,
-    long AmountMinorUnits,
-    long FeeMinorUnits,
-    string Currency,
-    string Narrative);
