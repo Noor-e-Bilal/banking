@@ -1,5 +1,7 @@
 using Banking.Domain.Common;
-using Banking.Domain.Entities;
+using Banking.Domain.Feature1_Ledger;
+using Banking.Domain.Feature2_ExternalTransfers;
+using Banking.Domain.Feature3_DeviceAuth;
 using Microsoft.EntityFrameworkCore;
 
 namespace Banking.Infrastructure.Persistence;
@@ -9,114 +11,247 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
     public DbSet<Account> Accounts => Set<Account>();
     public DbSet<JournalTransaction> JournalTransactions => Set<JournalTransaction>();
     public DbSet<LedgerEntry> LedgerEntries => Set<LedgerEntry>();
-    public DbSet<IdempotencyRecord> IdempotencyRecords => Set<IdempotencyRecord>();
+    public DbSet<IdempotencyRecord> IdempotencyKeys => Set<IdempotencyRecord>();
+
     public DbSet<ExternalTransfer> ExternalTransfers => Set<ExternalTransfer>();
     public DbSet<OutboxEvent> OutboxEvents => Set<OutboxEvent>();
-    public DbSet<OutboxDispatchStatus> OutboxDispatchStatuses => Set<OutboxDispatchStatus>();
     public DbSet<RailInboxEvent> RailInboxEvents => Set<RailInboxEvent>();
     public DbSet<ReconciliationBreak> ReconciliationBreaks => Set<ReconciliationBreak>();
+
     public DbSet<UserDevice> UserDevices => Set<UserDevice>();
-    public DbSet<RefreshTokenFamily> RefreshTokenFamilies => Set<RefreshTokenFamily>();
-    public DbSet<RefreshTokenRecord> RefreshTokenRecords => Set<RefreshTokenRecord>();
+    public DbSet<AuthChallenge> AuthChallenges => Set<AuthChallenge>();
+    public DbSet<TokenFamily> TokenFamilies => Set<TokenFamily>();
+    public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
     public DbSet<StepUpChallenge> StepUpChallenges => Set<StepUpChallenge>();
 
     public override Task<int> SaveChangesAsync(CancellationToken ct = default)
     {
-        var illegalMutations = ChangeTracker.Entries<IImmutableEntity>()
-            .Where(e => e.State is EntityState.Modified or EntityState.Deleted)
-            .ToList();
-
-        if (illegalMutations.Count > 0)
-        {
-            throw new InvalidOperationException(
-                $"Immutability violation: {illegalMutations.Entity.GetType().Name} cannot be updated or deleted.");
-        }
-
+        EnforceImmutabilityGuard();
         return base.SaveChangesAsync(ct);
     }
 
-    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    public override int SaveChanges()
     {
-        modelBuilder.Entity<Account>(e =>
+        EnforceImmutabilityGuard();
+        return base.SaveChanges();
+    }
+
+    private void EnforceImmutabilityGuard()
+    {
+        var illegal = ChangeTracker.Entries<IImmutableEntity>()
+            .Where(e => e.State is EntityState.Modified or EntityState.Deleted)
+            .ToList();
+
+        if (illegal.Count > 0)
+        {
+            var names = string.Join(", ", illegal.Select(e => e.Entity.GetType().Name).Distinct());
+            throw new DomainException("IMMUTABILITY_VIOLATION",
+                $"Append-only entity mutation blocked by DbContext guard: {names}");
+        }
+    }
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<Account>(e =>
         {
             e.ToTable("accounts");
             e.HasKey(x => x.AccountId);
-            e.Property(x => x.RowVersion).IsRowVersion();
+            e.Property(x => x.AccountId).HasColumnName("account_id");
+            e.Property(x => x.OwnerId).HasColumnName("owner_id");
+            e.Property(x => x.AccountType).HasColumnName("account_type").HasConversion<string>().HasMaxLength(32);
+            e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
+            e.Property(x => x.LedgerBalance).HasColumnName("ledger_balance");
+            e.Property(x => x.PendingHolds).HasColumnName("pending_holds");
+            e.Property(x => x.OverdraftLimit).HasColumnName("overdraft_limit");
+            e.Property(x => x.Status).HasColumnName("status").HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Version).HasColumnName("version").IsConcurrencyToken();
+            e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
+            e.Ignore(x => x.AvailableBalance);
         });
 
-        modelBuilder.Entity<JournalTransaction>(e =>
+        b.Entity<JournalTransaction>(e =>
         {
             e.ToTable("journal_transactions");
-            e.HasKey(x => x.Id);
+            e.HasKey(x => x.TransactionId);
+            e.Property(x => x.TransactionId).HasColumnName("transaction_id");
+            e.Property(x => x.IdempotencyKey).HasColumnName("idempotency_key").HasMaxLength(128);
             e.HasIndex(x => x.IdempotencyKey).IsUnique();
+            e.Property(x => x.ReferenceType).HasColumnName("reference_type").HasMaxLength(32);
+            e.Property(x => x.ReversedTransactionId).HasColumnName("reversed_tx_id");
+            e.Property(x => x.Narrative).HasColumnName("narrative");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.HasMany(x => x.Entries).WithOne().HasForeignKey(x => x.TransactionId);
         });
 
-        modelBuilder.Entity<LedgerEntry>(e =>
+        b.Entity<LedgerEntry>(e =>
         {
             e.ToTable("ledger_entries");
-            e.HasKey(x => x.Id);
+            e.HasKey(x => x.EntryId);
+            e.Property(x => x.EntryId).HasColumnName("entry_id");
+            e.Property(x => x.TransactionId).HasColumnName("transaction_id");
+            e.Property(x => x.AccountId).HasColumnName("account_id");
+            e.Property(x => x.Direction).HasColumnName("direction").HasConversion<string>().HasMaxLength(6);
+            e.Property(x => x.Amount).HasColumnName("amount");
+            e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
+            e.Property(x => x.ValueDate).HasColumnName("value_date");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.HasIndex(x => new { x.AccountId, x.CreatedAt });
         });
 
-        modelBuilder.Entity<IdempotencyRecord>(e =>
+        b.Entity<IdempotencyRecord>(e =>
         {
             e.ToTable("idempotency_keys");
             e.HasKey(x => x.IdempotencyKey);
+            e.Property(x => x.IdempotencyKey).HasColumnName("idempotency_key").HasMaxLength(128);
+            e.Property(x => x.RequestHash).HasColumnName("request_hash").HasMaxLength(64);
+            e.Property(x => x.Status).HasColumnName("status").HasMaxLength(16);
+            e.Property(x => x.ResponseCode).HasColumnName("response_code");
+            e.Property(x => x.ResponseBody).HasColumnName("response_body").HasColumnType("jsonb");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
         });
 
-        modelBuilder.Entity<ExternalTransfer>(e =>
+        b.Entity<ExternalTransfer>(e =>
         {
             e.ToTable("external_transfers");
             e.HasKey(x => x.TransferId);
+            e.Property(x => x.TransferId).HasColumnName("transfer_id");
+            e.Property(x => x.IdempotencyKey).HasColumnName("idempotency_key").HasMaxLength(128);
+            e.HasIndex(x => x.IdempotencyKey).IsUnique();
+            e.Property(x => x.EndToEndId).HasColumnName("end_to_end_id").HasMaxLength(64);
             e.HasIndex(x => x.EndToEndId).IsUnique();
+            e.Property(x => x.SenderAccountId).HasColumnName("sender_account_id");
+            e.Property(x => x.BeneficiaryIban).HasColumnName("beneficiary_iban").HasMaxLength(34);
+            e.Property(x => x.BeneficiaryBankBic).HasColumnName("beneficiary_bank_bic").HasMaxLength(16);
+            e.Property(x => x.Amount).HasColumnName("amount");
+            e.Property(x => x.Fee).HasColumnName("fee");
+            e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
+            e.Property(x => x.State).HasColumnName("state").HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.RailReference).HasColumnName("rail_reference").HasMaxLength(128);
+            e.Property(x => x.FailureReason).HasColumnName("failure_reason");
+            e.Property(x => x.InquiryAttempts).HasColumnName("inquiry_attempts");
+            e.Property(x => x.NextInquiryAt).HasColumnName("next_inquiry_at");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
+            e.HasIndex(x => new { x.State, x.NextInquiryAt });
         });
 
-        modelBuilder.Entity<OutboxEvent>(e =>
+        b.Entity<OutboxEvent>(e =>
         {
             e.ToTable("outbox_events");
-            e.HasKey(x => x.Id);
+            e.HasKey(x => x.EventId);
+            e.Property(x => x.EventId).HasColumnName("event_id");
+            e.Property(x => x.AggregateType).HasColumnName("aggregate_type").HasMaxLength(64);
+            e.Property(x => x.AggregateId).HasColumnName("aggregate_id");
+            e.Property(x => x.EventType).HasColumnName("event_type").HasMaxLength(64);
+            e.Property(x => x.PayloadJson).HasColumnName("payload_json").HasColumnType("jsonb");
+            e.Property(x => x.Status).HasColumnName("status").HasMaxLength(16);
+            e.Property(x => x.RetryCount).HasColumnName("retry_count");
+            e.Property(x => x.NextAttemptAt).HasColumnName("next_attempt_at");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.PublishedAt).HasColumnName("published_at");
+            e.HasIndex(x => new { x.Status, x.NextAttemptAt });
         });
 
-        modelBuilder.Entity<OutboxDispatchStatus>(e =>
-        {
-            e.ToTable("outbox_dispatch_statuses");
-            e.HasKey(x => x.OutboxEventId);
-        });
-
-        modelBuilder.Entity<RailInboxEvent>(e =>
+        b.Entity<RailInboxEvent>(e =>
         {
             e.ToTable("rail_inbox_events");
-            e.HasKey(x => x.Id);
-            e.HasIndex(x => new { x.RailName, x.ExternalEventId }).IsUnique();
+            e.HasKey(x => x.InboxId);
+            e.Property(x => x.InboxId).HasColumnName("inbox_id");
+            e.Property(x => x.RailId).HasColumnName("rail_id").HasMaxLength(32);
+            e.Property(x => x.ExternalEventId).HasColumnName("external_event_id").HasMaxLength(128);
+            e.HasIndex(x => new { x.RailId, x.ExternalEventId }).IsUnique();
+            e.Property(x => x.EndToEndId).HasColumnName("end_to_end_id").HasMaxLength(64);
+            e.Property(x => x.EventType).HasColumnName("event_type").HasMaxLength(32);
+            e.Property(x => x.RawPayload).HasColumnName("raw_payload").HasColumnType("jsonb");
+            e.Property(x => x.ReceivedAt).HasColumnName("received_at");
         });
 
-        modelBuilder.Entity<ReconciliationBreak>(e =>
+        b.Entity<ReconciliationBreak>(e =>
         {
             e.ToTable("reconciliation_breaks");
             e.HasKey(x => x.BreakId);
+            e.Property(x => x.BreakId).HasColumnName("break_id");
+            e.Property(x => x.SettlementDate).HasColumnName("settlement_date");
+            e.Property(x => x.EndToEndId).HasColumnName("end_to_end_id").HasMaxLength(64);
+            e.Property(x => x.BreakType).HasColumnName("break_type").HasConversion<string>().HasMaxLength(32);
+            e.Property(x => x.InternalAmount).HasColumnName("internal_amount");
+            e.Property(x => x.RailAmount).HasColumnName("rail_amount");
+            e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
+            e.Property(x => x.Status).HasColumnName("status").HasMaxLength(16);
+            e.Property(x => x.AssignedOwner).HasColumnName("assigned_owner").HasMaxLength(64);
+            e.Property(x => x.ResolutionNotes).HasColumnName("resolution_notes");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.ResolvedAt).HasColumnName("resolved_at");
         });
 
-        modelBuilder.Entity<UserDevice>(e =>
+        b.Entity<UserDevice>(e =>
         {
             e.ToTable("user_devices");
             e.HasKey(x => x.DeviceId);
+            e.Property(x => x.DeviceId).HasColumnName("device_id");
+            e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.Platform).HasColumnName("platform").HasMaxLength(16);
+            e.Property(x => x.PublicKeyPem).HasColumnName("public_key_pem");
+            e.Property(x => x.KeyVersion).HasColumnName("key_version");
+            e.Property(x => x.KeyStatus).HasColumnName("key_status").HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.RegisteredAt).HasColumnName("registered_at");
+            e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
         });
 
-        modelBuilder.Entity<RefreshTokenFamily>(e =>
+        b.Entity<AuthChallenge>(e =>
         {
-            e.ToTable("refresh_token_families");
-            e.HasKey(x => x.FamilyId);
+            e.ToTable("auth_challenges");
+            e.HasKey(x => x.ChallengeId);
+            e.Property(x => x.ChallengeId).HasColumnName("challenge_id");
+            e.Property(x => x.DeviceId).HasColumnName("device_id");
+            e.Property(x => x.Nonce).HasColumnName("nonce").HasMaxLength(128);
+            e.Property(x => x.ExpiresAt).HasColumnName("expires_at");
+            e.Property(x => x.Consumed).HasColumnName("consumed");
         });
 
-        modelBuilder.Entity<RefreshTokenRecord>(e =>
+        b.Entity<TokenFamily>(e =>
+        {
+            e.ToTable("token_families");
+            e.HasKey(x => x.FamilyId);
+            e.Property(x => x.FamilyId).HasColumnName("family_id");
+            e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.DeviceId).HasColumnName("device_id");
+            e.Property(x => x.KeyVersion).HasColumnName("key_version");
+            e.Property(x => x.Revoked).HasColumnName("revoked");
+            e.Property(x => x.RevocationReason).HasColumnName("revocation_reason");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.RevokedAt).HasColumnName("revoked_at");
+        });
+
+        b.Entity<RefreshToken>(e =>
         {
             e.ToTable("refresh_tokens");
-            e.HasKey(x => x.TokenHash);
+            e.HasKey(x => x.TokenId);
+            e.Property(x => x.TokenId).HasColumnName("token_id");
+            e.Property(x => x.FamilyId).HasColumnName("family_id");
+            e.Property(x => x.TokenHash).HasColumnName("token_hash").HasMaxLength(64);
+            e.HasIndex(x => x.TokenHash).IsUnique();
+            e.Property(x => x.ParentTokenId).HasColumnName("parent_token_id");
+            e.Property(x => x.ReplacedByRawToken).HasColumnName("replaced_by_raw_token");
+            e.Property(x => x.UsedAt).HasColumnName("used_at");
+            e.Property(x => x.ExpiresAt).HasColumnName("expires_at");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
         });
 
-        modelBuilder.Entity<StepUpChallenge>(e =>
+        b.Entity<StepUpChallenge>(e =>
         {
             e.ToTable("step_up_challenges");
             e.HasKey(x => x.ChallengeId);
+            e.Property(x => x.ChallengeId).HasColumnName("challenge_id");
+            e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.DeviceId).HasColumnName("device_id");
+            e.Property(x => x.ActionType).HasColumnName("action_type").HasMaxLength(32);
+            e.Property(x => x.TargetId).HasColumnName("target_id").HasMaxLength(128);
+            e.Property(x => x.AmountMinorUnits).HasColumnName("amount_minor_units");
+            e.Property(x => x.Nonce).HasColumnName("nonce").HasMaxLength(128);
+            e.Property(x => x.ExpectedPayloadHash).HasColumnName("expected_payload_hash").HasMaxLength(64);
+            e.Property(x => x.ExpiresAt).HasColumnName("expires_at");
+            e.Property(x => x.Consumed).HasColumnName("consumed");
         });
     }
 }
