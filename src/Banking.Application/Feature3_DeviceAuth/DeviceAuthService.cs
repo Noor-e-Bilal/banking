@@ -1,25 +1,37 @@
+using System.Security.Cryptography;
 using Banking.Application.Common;
 using Banking.Domain.Common;
 using Banking.Domain.Feature3_DeviceAuth;
 
 namespace Banking.Application.Feature3_DeviceAuth;
 
+public interface ICryptoVerifier
+{
+    bool VerifyEcdsaP256Signature(string publicKeyPem, string message, string signatureBase64);
+    string MintAccessToken(Guid userId, string deviceId, Guid familyId, int keyVersion, TimeSpan ttl);
+}
+
+public sealed record AuthTokenPair(string AccessToken, string RefreshToken, int ExpiresInSeconds);
+
 public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
 {
-    public async Task<UserDevice> RegisterDeviceAsync(RegisterDeviceCommand cmd, CancellationToken ct = default)
+    private static readonly TimeSpan AccessTokenTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan RefreshTokenTtl = TimeSpan.FromDays(7);
+    private static readonly TimeSpan ParallelRefreshGraceWindow = TimeSpan.FromSeconds(10);
+
+    public async Task RegisterDeviceAsync(Guid userId, string deviceId, string publicKeyPem, CancellationToken ct = default)
     {
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var existing = await uow.Devices.GetLockedByDeviceIdAsync(cmd.DeviceId, ct);
+            var existing = await uow.Devices.GetByDeviceIdAsync(deviceId, ct);
             if (existing is not null)
-                throw new DomainException("Device is already registered. Use /devices/rekey for biometric key rotation.");
+                throw new DomainException("DEVICE_ALREADY_REGISTERED", "Device already registered. Use /devices/rekey for biometric key rotation.");
 
-            var device = new UserDevice(cmd.DeviceId, cmd.UserId, cmd.PublicKeyPem, cmd.Platform);
+            var device = new UserDevice(deviceId, userId, publicKeyPem);
             await uow.Devices.AddAsync(device, ct);
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return device;
         }
         catch
         {
@@ -28,37 +40,37 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         }
     }
 
-    public async Task<AuthTokenPair> LoginWithDeviceAsync(DeviceLoginCommand cmd, CancellationToken ct = default)
+    public async Task<AuthTokenPair> LoginWithDeviceSignatureAsync(
+        string deviceId, string challengeNonce, string signatureBase64, CancellationToken ct = default)
     {
+        var now = DateTimeOffset.UtcNow;
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var device = await uow.Devices.GetLockedByDeviceIdAsync(cmd.DeviceId, ct)
-                ?? throw new DomainException("Device not registered.");
+            var device = await uow.Devices.GetByDeviceIdAsync(deviceId, ct)
+                ?? throw new DomainException("DEVICE_NOT_FOUND", "Unknown device.");
 
-            if (device.Status != DeviceKeyStatus.Active)
-                throw new DomainException($"Device key is {device.Status}; re-enrollment required.");
+            if (device.KeyStatus != DeviceKeyStatus.ACTIVE)
+                throw new DomainException("DEVICE_KEY_INVALIDATED", "Device key invalidated by OS biometric change; rekey required.");
 
-            var signedPayload = $"{cmd.DeviceId}|{cmd.Nonce}|{device.KeyVersion}";
-            if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, signedPayload, cmd.SignatureBase64))
-                throw new DomainException("Invalid device hardware signature.");
+            var payloadToVerify = $"{deviceId}|{challengeNonce}";
+            if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, payloadToVerify, signatureBase64))
+                throw new DomainException("INVALID_SIGNATURE", "Hardware key signature verification failed.");
 
             var family = new TokenFamily(Guid.NewGuid(), device.UserId, device.DeviceId, device.KeyVersion);
-            var rawRefresh = crypto.GenerateOpaqueRefreshToken();
-            var refreshHash = HashingHelper.Sha256Hex(rawRefresh);
-
-            var refreshEntity = new RefreshToken(
-                Guid.NewGuid(), family.FamilyId, refreshHash, null, DateTimeOffset.UtcNow.AddDays(14));
-
             await uow.TokenFamilies.AddAsync(family, ct);
+
+            var rawRefresh = GenerateOpaqueToken();
+            var refreshHash = HashingHelper.ComputeSha256(rawRefresh);
+            var refreshEntity = new RefreshToken(refreshHash, family.FamilyId, null, now.Add(RefreshTokenTtl));
             await uow.RefreshTokens.AddAsync(refreshEntity, ct);
 
-            var accessToken = crypto.MintJwtAccessToken(
-                device.UserId, device.DeviceId, family.FamilyId, device.KeyVersion, new[] { "hwk", "bio" });
+            var accessJwt = crypto.MintAccessToken(device.UserId, device.DeviceId, family.FamilyId, device.KeyVersion, AccessTokenTtl);
 
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return new AuthTokenPair(accessToken, rawRefresh, 300, device.KeyVersion);
+
+            return new AuthTokenPair(accessJwt, rawRefresh, (int)AccessTokenTtl.TotalSeconds);
         }
         catch
         {
@@ -67,73 +79,72 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         }
     }
 
-    /// <summary>
-    /// Single-use refresh rotation with 10-second parallel grace window (Bug 1 Fix)
-    /// and immediate family revocation on stale replay.
-    /// </summary>
-    public async Task<AuthTokenPair> RotateRefreshTokenAsync(RefreshTokenCommand cmd, CancellationToken ct = default)
+    public async Task<AuthTokenPair> RotateRefreshTokenAsync(string rawRefreshToken, string deviceId, CancellationToken ct = default)
     {
-        var presentedHash = HashingHelper.Sha256Hex(cmd.RefreshToken);
+        var now = DateTimeOffset.UtcNow;
+        var incomingHash = HashingHelper.ComputeSha256(rawRefreshToken);
 
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var token = await uow.RefreshTokens.GetLockedByHashAsync(presentedHash, ct)
-                ?? throw new DomainException("Invalid refresh token.");
+            var token = await uow.RefreshTokens.GetLockedByHashAsync(incomingHash, ct)
+                ?? throw new DomainException("INVALID_REFRESH_TOKEN", "Refresh token not recognized.");
 
             var family = await uow.TokenFamilies.GetLockedByIdAsync(token.FamilyId, ct)
-                ?? throw new DomainException("Token family not found.");
+                ?? throw new DomainException("FAMILY_NOT_FOUND", "Token family missing.");
 
             if (family.IsRevoked)
-                throw new DomainException("Session family has been revoked. Re-authenticate.");
+                throw new DomainException("SESSION_REVOKED", "Token family has been revoked.");
 
-            if (family.DeviceId != cmd.DeviceId)
+            if (family.DeviceId != deviceId)
             {
-                family.Revoke("Device ID mismatch on refresh.");
+                family.Revoke("DEVICE_BINDING_MISMATCH");
                 uow.TokenFamilies.Update(family);
                 await uow.SaveChangesAsync(ct);
                 await uow.CommitAsync(ct);
-                throw new DomainException("Security alert: refresh token presented from wrong device.");
+                throw new DomainException("DEVICE_MISMATCH", "Refresh token presented from unbound device.");
             }
 
-            if (token.IsExpired(DateTimeOffset.UtcNow))
-                throw new DomainException("Refresh token expired.");
+            if (token.IsExpired(now))
+                throw new DomainException("REFRESH_EXPIRED", "Refresh token expired.");
 
-            // Check if token was already used: either within 10s parallel grace window OR theft replay!
-            if (token.IsAlreadyUsed)
+            // Reuse detection with 10-second parallel mobile request grace window
+            if (token.IsUsed)
             {
-                if (token.IsWithinParallelGraceWindow(DateTimeOffset.UtcNow) && token.ReplacedByRawTokenCache is not null)
+                if (token.IsWithinParallelGraceWindow(now, ParallelRefreshGraceWindow))
                 {
-                    var graceAccess = crypto.MintJwtAccessToken(
-                        family.UserId, family.DeviceId, family.FamilyId, family.BoundKeyVersion, new[] { "hwk" });
-                    await uow.CommitAsync(ct);
-                    return new AuthTokenPair(graceAccess, token.ReplacedByRawTokenCache, 300, family.BoundKeyVersion);
+                    var child = await uow.RefreshTokens.GetByParentHashAsync(token.TokenHash, ct);
+                    if (child is not null && !child.IsUsed)
+                    {
+                        var freshJwt = crypto.MintAccessToken(family.UserId, family.DeviceId, family.FamilyId, family.KeyVersion, AccessTokenTtl);
+                        await uow.CommitAsync(ct);
+                        // Return already-minted child token hash placeholder or fresh access token
+                        return new AuthTokenPair(freshJwt, child.TokenHash, (int)AccessTokenTtl.TotalSeconds);
+                    }
                 }
 
-                // Theft detected! Revoke entire family immediately.
-                family.Revoke("Refresh token replay detected outside grace window.");
+                // Token replay outside grace window -> compromise detected -> revoke entire family
+                family.Revoke("REFRESH_TOKEN_REUSE_DETECTED");
                 uow.TokenFamilies.Update(family);
                 await uow.SaveChangesAsync(ct);
                 await uow.CommitAsync(ct);
-                throw new DomainException("Security alert: refresh token reuse detected; session revoked.");
+                throw new DomainException("TOKEN_REUSE_COMPROMISE", "Refresh token replay detected; entire session family revoked.");
             }
 
-            var newRawRefresh = crypto.GenerateOpaqueRefreshToken();
-            var newHash = HashingHelper.Sha256Hex(newRawRefresh);
-
-            token.MarkRotated(newHash, newRawRefresh);
-            var childToken = new RefreshToken(
-                Guid.NewGuid(), family.FamilyId, newHash, token.TokenHash, DateTimeOffset.UtcNow.AddDays(14));
-
+            token.MarkUsed(now);
             uow.RefreshTokens.Update(token);
-            await uow.RefreshTokens.AddAsync(childToken, ct);
 
-            var accessToken = crypto.MintJwtAccessToken(
-                family.UserId, family.DeviceId, family.FamilyId, family.BoundKeyVersion, new[] { "hwk" });
+            var nextRawRefresh = GenerateOpaqueToken();
+            var nextHash = HashingHelper.ComputeSha256(nextRawRefresh);
+            var nextToken = new RefreshToken(nextHash, family.FamilyId, token.TokenHash, now.Add(RefreshTokenTtl));
+            await uow.RefreshTokens.AddAsync(nextToken, ct);
+
+            var accessJwt = crypto.MintAccessToken(family.UserId, family.DeviceId, family.FamilyId, family.KeyVersion, AccessTokenTtl);
 
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return new AuthTokenPair(accessToken, newRawRefresh, 300, family.BoundKeyVersion);
+
+            return new AuthTokenPair(accessJwt, nextRawRefresh, (int)AccessTokenTtl.TotalSeconds);
         }
         catch
         {
@@ -142,38 +153,26 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         }
     }
 
-    /// <summary>
-    /// Bug 2 Fix: Graceful biometric key re-enrollment when OS invalidates hardware key on fingerprint change.
-    /// Atomically increments KeyVersion and revokes all token families bound to old KeyVersion.
-    /// </summary>
-    public async Task<UserDevice> RekeyDeviceAsync(RekeyDeviceCommand cmd, CancellationToken ct = default)
+    public async Task RekeyDeviceAsync(
+        string deviceId, string newPublicKeyPem, bool secondaryFactorVerified, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(cmd.SecondaryVerificationProof))
-            throw new DomainException("STEP_UP_REQUIRED: Password + KYC liveness verification required to rekey device.");
+        if (!secondaryFactorVerified)
+            throw new DomainException("STEP_UP_REQUIRED", "Secondary KYC/password verification required before rekeying device.");
 
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var device = await uow.Devices.GetLockedByDeviceIdAsync(cmd.DeviceId, ct)
-                ?? throw new DomainException("Device not found.");
+            var device = await uow.Devices.GetLockedByDeviceIdAsync(deviceId, ct)
+                ?? throw new DomainException("DEVICE_NOT_FOUND", "Unknown device.");
 
-            if (device.UserId != cmd.UserId)
-                throw new DomainException("Device does not belong to user.");
-
-            device.RotateKey(cmd.NewPublicKeyPem);
+            device.RotateKey(newPublicKeyPem);
             uow.Devices.Update(device);
 
-            // Revoke all active token families tied to previous key versions
-            var activeFamilies = await uow.TokenFamilies.GetActiveByDeviceAsync(cmd.DeviceId, ct);
-            foreach (var fam in activeFamilies)
-            {
-                fam.Revoke($"Device rekeyed to version {device.KeyVersion}");
-                uow.TokenFamilies.Update(fam);
-            }
+            // Revoke all token families bound to the invalidated key version
+            await uow.TokenFamilies.RevokeAllForDeviceAsync(deviceId, "BIOMETRIC_KEY_ROTATED", ct);
 
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return device;
         }
         catch
         {
@@ -182,24 +181,21 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         }
     }
 
-    /// <summary>
-    /// Creates a dynamic-linked Step-Up challenge bound to exact action, target, amount, and nonce.
-    /// </summary>
-    public async Task<StepUpChallenge> CreateStepUpChallengeAsync(CreateStepUpChallengeCommand cmd, CancellationToken ct = default)
+    public async Task<string> CreateStepUpChallengeAsync(
+        Guid userId, string deviceId, string action, string canonicalPayload, CancellationToken ct = default)
     {
-        var nonce = Guid.NewGuid().ToString("N");
-        var boundHash = ComputeStepUpHash(cmd.UserId, cmd.Action, cmd.TargetId, cmd.AmountMinorUnits, cmd.Currency, nonce);
-
-        var challenge = new StepUpChallenge(
-            Guid.NewGuid(), cmd.UserId, cmd.DeviceId, boundHash, nonce, DateTimeOffset.UtcNow.AddSeconds(60));
+        var nonce = GenerateOpaqueToken()[..24];
+        var expectedHash = HashingHelper.ComputeSha256($"{canonicalPayload}|{nonce}");
 
         await uow.BeginTransactionAsync(ct);
         try
         {
+            var challenge = new StepUpChallenge(
+                nonce, userId, deviceId, action, expectedHash, DateTimeOffset.UtcNow.AddSeconds(60));
             await uow.StepUpChallenges.AddAsync(challenge, ct);
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return challenge;
+            return nonce;
         }
         catch
         {
@@ -208,37 +204,26 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         }
     }
 
-    public async Task VerifyAndConsumeStepUpAsync(VerifyStepUpCommand cmd, CancellationToken ct = default)
+    public async Task VerifyAndConsumeStepUpAsync(
+        string deviceId, string nonce, string canonicalPayload, string signatureBase64, CancellationToken ct = default)
     {
-        await uow.BeginTransactionAsync(ct);
-        try
-        {
-            var challenge = await uow.StepUpChallenges.GetLockedByIdAsync(cmd.ChallengeId, ct)
-                ?? throw new DomainException("Step-up challenge not found.");
+        var device = await uow.Devices.GetByDeviceIdAsync(deviceId, ct)
+            ?? throw new DomainException("DEVICE_NOT_FOUND", "Unknown device.");
 
-            var device = await uow.Devices.GetLockedByDeviceIdAsync(cmd.DeviceId, ct)
-                ?? throw new DomainException("Device not found.");
+        var challenge = await uow.StepUpChallenges.GetLockedByNonceAsync(nonce, ct)
+            ?? throw new DomainException("INVALID_STEP_UP_NONCE", "Step-up challenge not found.");
 
-            var expectedHash = ComputeStepUpHash(
-                challenge.UserId, cmd.Action, cmd.TargetId, cmd.AmountMinorUnits, cmd.Currency, challenge.Nonce);
+        var recomputedHash = HashingHelper.ComputeSha256($"{canonicalPayload}|{nonce}");
+        if (!string.Equals(challenge.ExpectedPayloadHash, recomputedHash, StringComparison.Ordinal))
+            throw new DomainException("STEP_UP_PAYLOAD_TAMPERED", "Step-up signature does not match transaction parameters.");
 
-            if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, expectedHash, cmd.SignatureBase64))
-                throw new DomainException("Step-up hardware signature verification failed.");
+        if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, recomputedHash, signatureBase64))
+            throw new DomainException("INVALID_STEP_UP_SIGNATURE", "Hardware signature verification failed.");
 
-            challenge.VerifyAndConsume(expectedHash, DateTimeOffset.UtcNow);
-            uow.StepUpChallenges.Update(challenge);
-
-            await uow.SaveChangesAsync(ct);
-            await uow.CommitAsync(ct);
-        }
-        catch
-        {
-            await uow.RollbackAsync(ct);
-            throw;
-        }
+        challenge.Consume(DateTimeOffset.UtcNow);
+        uow.StepUpChallenges.Update(challenge);
     }
 
-    public static string ComputeStepUpHash(
-        Guid userId, string action, string targetId, long amountMinorUnits, string currency, string nonce)
-        => HashingHelper.Sha256Hex($"{userId}|{action}|{targetId}|{amountMinorUnits}|{currency.ToUpperInvariant()}|{nonce}");
+    private static string GenerateOpaqueToken() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 }

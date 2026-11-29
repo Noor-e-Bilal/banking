@@ -6,91 +6,125 @@ using Banking.Domain.Feature2_ExternalTransfers;
 
 namespace Banking.Application.Feature2_ExternalTransfers;
 
-public sealed class ExternalTransferService(IUnitOfWork uow, IRailGatewayClient railClient)
+public sealed record ExternalTransferRequest(
+    string IdempotencyKey,
+    Guid SenderAccountId,
+    Guid TransitAccountId,
+    Guid FeeAccountId,
+    string BeneficiaryIban,
+    string RailName,
+    long AmountMinorUnits,
+    long FeeMinorUnits,
+    string Currency);
+
+public sealed record ExternalTransferResponse(
+    Guid TransferId,
+    string EndToEndId,
+    string State);
+
+public sealed record RailWebhookPayload(
+    string RailName,
+    string RailEventId,
+    string EndToEndId,
+    string EventType, // "ACCEPTED", "SETTLED", "REJECTED"
+    string? Reason);
+
+public sealed record RailSettlementRow(
+    string EndToEndId,
+    long SettledAmountMinorUnits,
+    string Status);
+
+public enum RailSubmissionOutcome { Accepted, Rejected, TimeoutUnknown }
+
+public sealed record RailSubmissionResult(RailSubmissionOutcome Outcome, string? Reason = null);
+
+public interface IRailGatewayClient
 {
-    /// <summary>
-    /// Step 1: Atomically reserves customer funds into Transit account AND inserts Transactional Outbox event.
-    /// Eliminates dual-write crash loss.
-    /// </summary>
-    public async Task<ExternalTransferDto> InitiateAsync(InitiateExternalTransferCommand cmd, CancellationToken ct = default)
+    Task<RailSubmissionResult> SubmitTransferAsync(ExternalTransfer transfer, CancellationToken ct = default);
+    Task<RailSubmissionResult> InquireStatusAsync(ExternalTransfer transfer, CancellationToken ct = default);
+}
+
+public sealed class ExternalTransferService(IUnitOfWork uow, Guid settlementAccountId)
+{
+    public async Task<ExternalTransferResponse> InitiateAsync(ExternalTransferRequest req, CancellationToken ct = default)
     {
-        var requestHash = HashingHelper.Sha256Hex(
-            $"{cmd.SenderAccountId}|{cmd.BeneficiaryIban}|{cmd.RailName}|{cmd.AmountMinorUnits}|{cmd.Currency}");
+        var requestHash = HashingHelper.ComputeSha256(
+            $"EXT|{req.SenderAccountId}|{req.BeneficiaryIban}|{req.RailName}|{req.AmountMinorUnits}|{req.FeeMinorUnits}|{req.Currency}");
 
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var claimed = await uow.IdempotencyKeys.TryClaimAsync(cmd.IdempotencyKey, requestHash, ct);
+            var claimed = await uow.IdempotencyKeys.TryClaimAsync(req.IdempotencyKey, requestHash, ct);
             if (!claimed)
             {
-                var existing = await uow.IdempotencyKeys.GetLockedAsync(cmd.IdempotencyKey, ct)!;
-                existing!.EnsureMatchesHash(requestHash);
-                if (existing.Status == IdempotencyStatus.Completed && existing.ResponseBody is not null)
-                {
-                    await uow.CommitAsync(ct);
-                    return JsonSerializer.Deserialize<ExternalTransferDto>(existing.ResponseBody)!;
-                }
-                throw new DomainException("Duplicate external transfer request currently processing.");
+                var existing = await uow.IdempotencyKeys.GetLockedAsync(req.IdempotencyKey, ct)
+                    ?? throw new DomainException("IDEMPOTENCY_CONFLICT", "Unable to retrieve idempotency record.");
+                if (existing.RequestHash != requestHash)
+                    throw new DomainException("IDEMPOTENCY_PAYLOAD_MISMATCH", "Idempotency-Key reused with different payload.");
+
+                await uow.CommitAsync(ct);
+                return JsonSerializer.Deserialize<ExternalTransferResponse>(existing.ResponseBody!)!;
             }
 
-            var accounts = await uow.Accounts.LockAccountsInOrderAsync(
-                new[] { cmd.SenderAccountId, cmd.TransitAccountId }, ct);
+            var idsToLock = req.FeeMinorUnits > 0
+                ? new[] { req.SenderAccountId, req.TransitAccountId, req.FeeAccountId }
+                : new[] { req.SenderAccountId, req.TransitAccountId };
 
-            var sender = accounts[cmd.SenderAccountId];
-            var transit = accounts[cmd.TransitAccountId];
-            var currency = cmd.Currency.ToUpperInvariant();
-            var amount = new Money(cmd.AmountMinorUnits, currency);
+            var accounts = await uow.Accounts.LockAccountsInOrderAsync(idsToLock, ct);
+            var sender = accounts[req.SenderAccountId];
+            var transit = accounts[req.TransitAccountId];
+            var totalDebit = req.AmountMinorUnits + req.FeeMinorUnits;
 
-            // Reserve customer funds into Outbound Transit clearing account
-            sender.Debit(amount);
-            transit.Credit(amount);
+            sender.EnsureCanDebit(totalDebit);
 
-            var journal = new JournalTransaction(
-                Guid.NewGuid(), $"reserve-{cmd.IdempotencyKey}", "EXTERNAL_RESERVE",
-                $"Reserve funds for {cmd.RailName} transfer to {cmd.BeneficiaryIban}");
-            journal.AddEntry(sender.AccountId, EntryDirection.Debit, amount);
-            journal.AddEntry(transit.AccountId, EntryDirection.Credit, amount);
-            journal.ValidateBalanced();
-
-            var endToEndId = $"E2E-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..28].ToUpperInvariant();
-            var transfer = new ExternalTransfer(
-                Guid.NewGuid(),
-                endToEndId,
-                cmd.SenderAccountId,
-                cmd.TransitAccountId,
-                cmd.SettlementAssetAccountId,
-                cmd.BeneficiaryIban,
-                cmd.RailName,
-                cmd.AmountMinorUnits,
-                currency);
-
-            var outboxPayload = JsonSerializer.Serialize(new
+            var lines = new List<(Guid, EntryDirection, long, string)>
             {
-                transfer.TransferId,
-                transfer.EndToEndId,
-                transfer.RailName,
-                transfer.BeneficiaryIban,
-                transfer.AmountMinorUnits,
-                transfer.Currency
-            });
+                (sender.AccountId, EntryDirection.DEBIT, totalDebit, req.Currency),
+                (transit.AccountId, EntryDirection.CREDIT, req.AmountMinorUnits, req.Currency)
+            };
 
-            var outboxEvent = new OutboxEvent(
-                Guid.NewGuid(), "ExternalTransfer", transfer.TransferId, "SUBMIT_TO_RAIL", outboxPayload);
+            if (req.FeeMinorUnits > 0)
+            {
+                var feeAcc = accounts[req.FeeAccountId];
+                lines.Add((feeAcc.AccountId, EntryDirection.CREDIT, req.FeeMinorUnits, req.Currency));
+                feeAcc.ApplyBalanceDelta(req.FeeMinorUnits);
+                uow.Accounts.Update(feeAcc);
+            }
 
+            var transferId = Guid.NewGuid();
+            var endToEndId = $"E2E-{DateTime.UtcNow:yyyyMMdd}-{transferId.ToString("N")[..12].ToUpperInvariant()}";
+
+            var journal = JournalTransaction.CreateBalanced(
+                req.IdempotencyKey,
+                "EXTERNAL_TRANSFER_RESERVE",
+                $"Reserve external transfer {endToEndId} to {req.BeneficiaryIban}",
+                lines);
+
+            sender.ApplyBalanceDelta(-totalDebit);
+            transit.ApplyBalanceDelta(req.AmountMinorUnits);
             uow.Accounts.Update(sender);
             uow.Accounts.Update(transit);
             await uow.Journals.AddAsync(journal, ct);
-            await uow.LedgerEntries.AddRangeAsync(journal.Entries, ct);
+
+            var transfer = new ExternalTransfer(
+                transferId, endToEndId, req.IdempotencyKey, req.SenderAccountId,
+                req.BeneficiaryIban, req.RailName, req.AmountMinorUnits, req.FeeMinorUnits, req.Currency);
             await uow.ExternalTransfers.AddAsync(transfer, ct);
-            await uow.OutboxEvents.AddAsync(outboxEvent, ct);
 
-            var dto = MapDto(transfer);
-            var idem = await uow.IdempotencyKeys.GetLockedAsync(cmd.IdempotencyKey, ct);
-            idem?.Complete(202, JsonSerializer.Serialize(dto));
+            var outbox = new OutboxEvent(
+                Guid.NewGuid(),
+                "ExternalTransfer",
+                transferId,
+                "SUBMIT_TO_RAIL",
+                JsonSerializer.Serialize(new { transfer.TransferId, transfer.EndToEndId }));
+            await uow.OutboxEvents.AddAsync(outbox, ct);
+
+            var response = new ExternalTransferResponse(transferId, endToEndId, transfer.State.ToString());
+            await uow.IdempotencyKeys.CompleteAsync(req.IdempotencyKey, 202, JsonSerializer.Serialize(response), ct);
 
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return dto;
+            return response;
         }
         catch
         {
@@ -99,141 +133,89 @@ public sealed class ExternalTransferService(IUnitOfWork uow, IRailGatewayClient 
         }
     }
 
-    /// <summary>
-    /// Step 2: Outbox Relay Worker processor. Sends payment to rail and handles timeouts via UNKNOWN state (never blind-reversing).
-    /// </summary>
-    public async Task ProcessOutboxBatchAsync(int batchSize, CancellationToken ct = default)
-    {
-        await uow.BeginTransactionAsync(ct);
-        List<OutboxEvent> pending;
-        try
-        {
-            pending = await uow.OutboxEvents.ClaimPendingBatchAsync(batchSize, ct);
-            await uow.CommitAsync(ct);
-        }
-        catch
-        {
-            await uow.RollbackAsync(ct);
-            throw;
-        }
-
-        foreach (var evt in pending)
-        {
-            await ProcessSingleOutboxEventAsync(evt, ct);
-        }
-    }
-
-    private async Task ProcessSingleOutboxEventAsync(OutboxEvent evt, CancellationToken ct)
+    public async Task HandleRailWebhookAsync(RailWebhookPayload webhook, Guid transitAccountId, CancellationToken ct = default)
     {
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var transfer = await uow.ExternalTransfers.GetLockedByIdAsync(evt.AggregateId, ct);
-            if (transfer is null)
+            // Inbox deduplication guard against duplicate callbacks
+            var isNewEvent = await uow.RailInbox.TryRecordEventAsync(
+                webhook.RailName, webhook.RailEventId, webhook.EndToEndId, JsonSerializer.Serialize(webhook), ct);
+            if (!isNewEvent)
             {
-                evt.MarkDispatched();
-                uow.OutboxEvents.Update(evt);
-                await uow.SaveChangesAsync(ct);
-                await uow.CommitAsync(ct);
-                return;
-            }
-
-            // Only submit if still in FundsReserved; if async webhook already settled it early, skip safely!
-            if (transfer.State == ExternalTransferState.FundsReserved)
-            {
-                transfer.MarkSubmitted();
-                uow.ExternalTransfers.Update(transfer);
-                await uow.SaveChangesAsync(ct);
-            }
-            await uow.CommitAsync(ct);
-
-            // External network call runs OUTSIDE open DB row locks
-            var result = await railClient.SubmitPaymentAsync(
-                transfer.RailName,
-                transfer.EndToEndId,
-                transfer.BeneficiaryIban,
-                transfer.AmountMinorUnits,
-                transfer.Currency,
-                ct);
-
-            await uow.BeginTransactionAsync(ct);
-            var lockedTransfer = (await uow.ExternalTransfers.GetLockedByIdAsync(transfer.TransferId, ct))!;
-
-            if (result.TimedOut)
-            {
-                // Bug 1 Fix: Never blindly reverse on timeout! Transition to UNKNOWN + exponential backoff inquiry.
-                lockedTransfer.MarkUnknown();
-                uow.ExternalTransfers.Update(lockedTransfer);
-            }
-            else if (result.ImmediatelySettled)
-            {
-                await SettleTransferInternalAsync(lockedTransfer, ct);
-            }
-            else if (result.Accepted)
-            {
-                lockedTransfer.MarkAccepted();
-                uow.ExternalTransfers.Update(lockedTransfer);
-            }
-            else
-            {
-                await ReverseTransferInternalAsync(lockedTransfer, result.RejectionReason ?? "Rail rejected", ct);
-            }
-
-            evt.MarkDispatched();
-            uow.OutboxEvents.Update(evt);
-            await uow.SaveChangesAsync(ct);
-            await uow.CommitAsync(ct);
-        }
-        catch (Exception ex)
-        {
-            await uow.RollbackAsync(ct);
-            await uow.BeginTransactionAsync(ct);
-            evt.ScheduleRetry(ex.Message);
-            uow.OutboxEvents.Update(evt);
-            await uow.SaveChangesAsync(ct);
-            await uow.CommitAsync(ct);
-        }
-    }
-
-    /// <summary>
-    /// Step 3: Idempotent Webhook Consumer using Inbox table + monotonic state machine.
-    /// Safely handles duplicate webhooks and SETTLED arriving before ACCEPTED.
-    /// </summary>
-    public async Task HandleRailWebhookAsync(RailWebhookPayload webhook, CancellationToken ct = default)
-    {
-        await uow.BeginTransactionAsync(ct);
-        try
-        {
-            var isNew = await uow.RailInbox.TryRecordEventAsync(
-                webhook.RailName, webhook.ExternalEventId, webhook.EventType, ct);
-
-            if (!isNew)
-            {
-                // Duplicate webhook already processed
                 await uow.CommitAsync(ct);
                 return;
             }
 
             var transfer = await uow.ExternalTransfers.GetLockedByEndToEndIdAsync(webhook.EndToEndId, ct)
-                ?? throw new DomainException($"Unknown EndToEndId: {webhook.EndToEndId}");
+                ?? throw new DomainException("UNKNOWN_TRANSFER", $"Transfer {webhook.EndToEndId} not found.");
 
             switch (webhook.EventType.ToUpperInvariant())
             {
                 case "ACCEPTED":
-                    transfer.MarkAccepted(); // Safely no-ops if already SETTLED/COMPLETED
+                    transfer.TryMarkAccepted();
                     uow.ExternalTransfers.Update(transfer);
                     break;
 
                 case "SETTLED":
-                    await SettleTransferInternalAsync(transfer, ct);
+                    if (transfer.TryTransitionToSettled())
+                    {
+                        var accounts = await uow.Accounts.LockAccountsInOrderAsync(
+                            new[] { transitAccountId, settlementAccountId }, ct);
+
+                        var transit = accounts[transitAccountId];
+                        var settlement = accounts[settlementAccountId];
+
+                        var journal = JournalTransaction.CreateBalanced(
+                            $"SETTLE-{transfer.EndToEndId}",
+                            "EXTERNAL_TRANSFER_SETTLE",
+                            $"Settle external transfer {transfer.EndToEndId}",
+                            new[]
+                            {
+                                (transit.AccountId, EntryDirection.DEBIT, transfer.AmountMinorUnits, transfer.Currency),
+                                (settlement.AccountId, EntryDirection.CREDIT, transfer.AmountMinorUnits, transfer.Currency)
+                            });
+
+                        transit.ApplyBalanceDelta(-transfer.AmountMinorUnits);
+                        settlement.ApplyBalanceDelta(transfer.AmountMinorUnits);
+                        uow.Accounts.Update(transit);
+                        uow.Accounts.Update(settlement);
+                        await uow.Journals.AddAsync(journal, ct);
+
+                        transfer.MarkCompleted();
+                        uow.ExternalTransfers.Update(transfer);
+                    }
                     break;
 
                 case "REJECTED":
-                    await ReverseTransferInternalAsync(transfer, webhook.FailureReason ?? "Rejected by rail", ct);
-                    break;
+                    if (transfer.TryTransitionToRejected(webhook.Reason ?? "Rejected by receiving bank"))
+                    {
+                        var accounts = await uow.Accounts.LockAccountsInOrderAsync(
+                            new[] { transitAccountId, transfer.SenderAccountId }, ct);
 
-                default:
-                    throw new DomainException($"Unsupported webhook event type: {webhook.EventType}");
+                        var transit = accounts[transitAccountId];
+                        var sender = accounts[transfer.SenderAccountId];
+
+                        var journal = JournalTransaction.CreateBalanced(
+                            $"REVERSE-{transfer.EndToEndId}",
+                            "EXTERNAL_TRANSFER_REVERSAL",
+                            $"Reverse rejected transfer {transfer.EndToEndId}: {webhook.Reason}",
+                            new[]
+                            {
+                                (transit.AccountId, EntryDirection.DEBIT, transfer.AmountMinorUnits, transfer.Currency),
+                                (sender.AccountId, EntryDirection.CREDIT, transfer.AmountMinorUnits, transfer.Currency)
+                            });
+
+                        transit.ApplyBalanceDelta(-transfer.AmountMinorUnits);
+                        sender.ApplyBalanceDelta(transfer.AmountMinorUnits);
+                        uow.Accounts.Update(transit);
+                        uow.Accounts.Update(sender);
+                        await uow.Journals.AddAsync(journal, ct);
+
+                        transfer.MarkReversed();
+                        uow.ExternalTransfers.Update(transfer);
+                    }
+                    break;
             }
 
             await uow.SaveChangesAsync(ct);
@@ -245,118 +227,68 @@ public sealed class ExternalTransferService(IUnitOfWork uow, IRailGatewayClient 
             throw;
         }
     }
+}
 
-    /// <summary>
-    /// Step 4: Status Inquiry Worker for UNKNOWN transfers using capped exponential backoff + jitter.
-    /// </summary>
-    public async Task RunStatusInquiriesAsync(int batchSize, CancellationToken ct = default)
+public sealed class ReconciliationService(IUnitOfWork uow)
+{
+    public async Task<IReadOnlyList<ReconciliationBreak>> ReconcileDailyFileAsync(
+        string railName,
+        DateOnly settlementDate,
+        IReadOnlyList<RailSettlementRow> railRows,
+        CancellationToken ct = default)
     {
-        var dueTransfers = await uow.ExternalTransfers.GetDueUnknownTransfersAsync(DateTimeOffset.UtcNow, batchSize, ct);
-        foreach (var item in dueTransfers)
+        await uow.BeginTransactionAsync(ct);
+        try
         {
-            var status = await railClient.QueryStatusAsync(item.RailName, item.EndToEndId, ct);
+            var internalTransfers = await uow.ExternalTransfers.GetByRailForDateAsync(railName, settlementDate, ct);
+            var internalByE2E = internalTransfers.ToDictionary(t => t.EndToEndId);
+            var railByE2E = railRows.Where(r => r.Status == "SETTLED").ToDictionary(r => r.EndToEndId);
 
-            await uow.BeginTransactionAsync(ct);
-            try
+            var breaks = new List<ReconciliationBreak>();
+
+            foreach (var (e2e, railRow) in railByE2E)
             {
-                var locked = await uow.ExternalTransfers.GetLockedByIdAsync(item.TransferId, ct);
-                if (locked is null || locked.State != ExternalTransferState.Unknown)
+                if (!internalByE2E.TryGetValue(e2e, out var internalTx))
                 {
-                    await uow.CommitAsync(ct);
-                    continue;
+                    breaks.Add(new ReconciliationBreak(
+                        Guid.NewGuid(), railName, settlementDate, e2e,
+                        BreakType.MISSING_IN_LEDGER, 0, railRow.SettledAmountMinorUnits));
                 }
-
-                if (status.Status == "SETTLED")
+                else if (internalTx.AmountMinorUnits != railRow.SettledAmountMinorUnits)
                 {
-                    await SettleTransferInternalAsync(locked, ct);
+                    breaks.Add(new ReconciliationBreak(
+                        Guid.NewGuid(), railName, settlementDate, e2e,
+                        BreakType.AMOUNT_MISMATCH, internalTx.AmountMinorUnits, railRow.SettledAmountMinorUnits));
                 }
-                else if (status.Status == "REJECTED")
+                else if (internalTx.State != ExternalTransferState.COMPLETED)
                 {
-                    await ReverseTransferInternalAsync(locked, status.FailureReason ?? "Rejected on inquiry", ct);
+                    breaks.Add(new ReconciliationBreak(
+                        Guid.NewGuid(), railName, settlementDate, e2e,
+                        BreakType.MISSING_IN_LEDGER, 0, railRow.SettledAmountMinorUnits));
                 }
-                else
-                {
-                    locked.RecordInquiryStillUnknown();
-                    uow.ExternalTransfers.Update(locked);
-                }
-
-                await uow.SaveChangesAsync(ct);
-                await uow.CommitAsync(ct);
             }
-            catch
+
+            foreach (var (e2e, internalTx) in internalByE2E)
             {
-                await uow.RollbackAsync(ct);
-                throw;
+                if (internalTx.State == ExternalTransferState.COMPLETED && !railByE2E.ContainsKey(e2e))
+                {
+                    breaks.Add(new ReconciliationBreak(
+                        Guid.NewGuid(), railName, settlementDate, e2e,
+                        BreakType.MISSING_IN_RAIL, internalTx.AmountMinorUnits, 0));
+                }
             }
+
+            foreach (var b in breaks)
+                await uow.ReconciliationBreaks.AddAsync(b, ct);
+
+            await uow.SaveChangesAsync(ct);
+            await uow.CommitAsync(ct);
+            return breaks;
+        }
+        catch
+        {
+            await uow.RollbackAsync(ct);
+            throw;
         }
     }
-
-    private async Task SettleTransferInternalAsync(ExternalTransfer transfer, CancellationToken ct)
-    {
-        if (transfer.State is ExternalTransferState.Settled or ExternalTransferState.Completed)
-            return;
-
-        transfer.MarkSettled();
-
-        var accounts = await uow.Accounts.LockAccountsInOrderAsync(
-            new[] { transfer.TransitAccountId, transfer.SettlementAssetAccountId }, ct);
-
-        var transit = accounts[transfer.TransitAccountId];
-        var settlementAsset = accounts[transfer.SettlementAssetAccountId];
-        var amount = new Money(transfer.AmountMinorUnits, transfer.Currency);
-
-        // Clear Transit liability against Central Bank Settlement asset
-        transit.Debit(amount);
-        settlementAsset.Debit(amount); // Asset decreases when cash leaves bank at central bank
-
-        var journal = new JournalTransaction(
-            Guid.NewGuid(), $"settle-{transfer.EndToEndId}", "EXTERNAL_SETTLEMENT",
-            $"Settlement confirmed for {transfer.EndToEndId}");
-        journal.AddEntry(transit.AccountId, EntryDirection.Debit, amount);
-        journal.AddEntry(settlementAsset.AccountId, EntryDirection.Credit, amount);
-        journal.ValidateBalanced();
-
-        transfer.MarkCompleted();
-
-        uow.Accounts.Update(transit);
-        uow.Accounts.Update(settlementAsset);
-        uow.ExternalTransfers.Update(transfer);
-        await uow.Journals.AddAsync(journal, ct);
-        await uow.LedgerEntries.AddRangeAsync(journal.Entries, ct);
-    }
-
-    private async Task ReverseTransferInternalAsync(ExternalTransfer transfer, string reason, CancellationToken ct)
-    {
-        if (transfer.State == ExternalTransferState.Reversed)
-            return;
-
-        transfer.MarkRejectedAndReversed(reason);
-
-        var accounts = await uow.Accounts.LockAccountsInOrderAsync(
-            new[] { transfer.SenderAccountId, transfer.TransitAccountId }, ct);
-
-        var sender = accounts[transfer.SenderAccountId];
-        var transit = accounts[transfer.TransitAccountId];
-        var amount = new Money(transfer.AmountMinorUnits, transfer.Currency);
-
-        // Append-only Reversal entry returning Transit funds to Customer Deposit
-        transit.Debit(amount);
-        sender.Credit(amount);
-
-        var journal = new JournalTransaction(
-            Guid.NewGuid(), $"reverse-{transfer.EndToEndId}", "REVERSAL",
-            $"Reversal for {transfer.EndToEndId}: {reason}");
-        journal.AddEntry(transit.AccountId, EntryDirection.Debit, amount);
-        journal.AddEntry(sender.AccountId, EntryDirection.Credit, amount);
-        journal.ValidateBalanced();
-
-        uow.Accounts.Update(sender);
-        uow.Accounts.Update(transit);
-        uow.ExternalTransfers.Update(transfer);
-        await uow.Journals.AddAsync(journal, ct);
-        await uow.LedgerEntries.AddRangeAsync(journal.Entries, ct);
-    }
-
-    private static ExternalTransferDto MapDto(ExternalTransfer t) => new(
-        t.TransferId, t.EndToEndId, t.State.ToString(), t.AmountMinorUnits, t.Currency, t.InquiryAttempts, t.NextInquiryAt);
 }

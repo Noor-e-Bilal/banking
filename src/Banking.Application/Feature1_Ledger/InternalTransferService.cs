@@ -5,92 +5,106 @@ using Banking.Domain.Feature1_Ledger;
 
 namespace Banking.Application.Feature1_Ledger;
 
+public sealed record InternalTransferRequest(
+    string IdempotencyKey,
+    Guid SenderAccountId,
+    Guid ReceiverAccountId,
+    Guid FeeAccountId,
+    long AmountMinorUnits,
+    long FeeMinorUnits,
+    string Currency,
+    string Narrative);
+
+public sealed record InternalTransferResponse(
+    Guid TransactionId,
+    string Status,
+    long SenderAvailableBalance);
+
 public sealed class InternalTransferService(IUnitOfWork uow)
 {
-    public async Task<InternalTransferResult> ExecuteAsync(InternalTransferCommand cmd, CancellationToken ct = default)
+    public async Task<InternalTransferResponse> ExecuteAsync(InternalTransferRequest req, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(cmd.IdempotencyKey))
-            throw new DomainException("Idempotency-Key header is required.");
-        if (cmd.AmountMinorUnits <= 0 || cmd.FeeMinorUnits < 0)
-            throw new DomainException("Amount must be positive and fee cannot be negative.");
-        if (cmd.SenderAccountId == cmd.ReceiverAccountId)
-            throw new DomainException("Sender and receiver accounts must differ.");
+        if (string.IsNullOrWhiteSpace(req.IdempotencyKey))
+            throw new DomainException("MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header is required.");
+        if (req.AmountMinorUnits <= 0 || req.FeeMinorUnits < 0)
+            throw new DomainException("INVALID_AMOUNT", "Transfer amount must be > 0 and fee >= 0.");
+        if (req.SenderAccountId == req.ReceiverAccountId)
+            throw new DomainException("SELF_TRANSFER_FORBIDDEN", "Sender and receiver accounts must differ.");
 
-        var requestHash = HashingHelper.Sha256Hex(
-            $"{cmd.SenderAccountId}|{cmd.ReceiverAccountId}|{cmd.FeeAccountId}|{cmd.AmountMinorUnits}|{cmd.FeeMinorUnits}|{cmd.Currency.ToUpperInvariant()}");
+        var requestHash = HashingHelper.ComputeSha256(
+            $"{req.SenderAccountId}|{req.ReceiverAccountId}|{req.FeeAccountId}|{req.AmountMinorUnits}|{req.FeeMinorUnits}|{req.Currency.ToUpperInvariant()}");
 
         await uow.BeginTransactionAsync(ct);
         try
         {
-            // 1. Atomic Idempotency Gate (handles 100x concurrent identical retries)
-            var claimed = await uow.IdempotencyKeys.TryClaimAsync(cmd.IdempotencyKey, requestHash, ct);
+            var claimed = await uow.IdempotencyKeys.TryClaimAsync(req.IdempotencyKey, requestHash, ct);
             if (!claimed)
             {
-                var existing = await uow.IdempotencyKeys.GetLockedAsync(cmd.IdempotencyKey, ct)
-                    ?? throw new DomainException("Idempotency record missing after conflict.");
+                var existing = await uow.IdempotencyKeys.GetLockedAsync(req.IdempotencyKey, ct)
+                    ?? throw new DomainException("IDEMPOTENCY_CONFLICT", "Unable to retrieve idempotency record.");
 
-                existing.EnsureMatchesHash(requestHash);
-                if (existing.Status == IdempotencyStatus.Completed && existing.ResponseBody is not null)
-                {
-                    await uow.CommitAsync(ct);
-                    return JsonSerializer.Deserialize<InternalTransferResult>(existing.ResponseBody)!;
-                }
-                throw new DomainException("Concurrent request with same Idempotency-Key still in progress.");
+                if (!string.Equals(existing.RequestHash, requestHash, StringComparison.Ordinal))
+                    throw new DomainException("IDEMPOTENCY_PAYLOAD_MISMATCH", "Idempotency-Key reused with different payload.");
+
+                await uow.CommitAsync(ct);
+                return JsonSerializer.Deserialize<InternalTransferResponse>(existing.ResponseBody!)!;
             }
 
-            // 2. Deterministic Lock Ordering across ALL accounts (User + Counterparty + FeeAccount)
-            // Fixes SQLSTATE 40P01 AB-BA & Fee-Sweep deadlocks
-            var idsToLock = cmd.FeeMinorUnits > 0
-                ? new[] { cmd.SenderAccountId, cmd.ReceiverAccountId, cmd.FeeAccountId }
-                : new[] { cmd.SenderAccountId, cmd.ReceiverAccountId };
+            // Deterministic lock ordering across ALL participating accounts (prevents 40P01 deadlocks)
+            var idsToLock = req.FeeMinorUnits > 0
+                ? new[] { req.SenderAccountId, req.ReceiverAccountId, req.FeeAccountId }
+                : new[] { req.SenderAccountId, req.ReceiverAccountId };
 
             var accounts = await uow.Accounts.LockAccountsInOrderAsync(idsToLock, ct);
 
-            var sender = accounts[cmd.SenderAccountId];
-            var receiver = accounts[cmd.ReceiverAccountId];
-            var currency = cmd.Currency.ToUpperInvariant();
+            var sender = accounts[req.SenderAccountId];
+            var receiver = accounts[req.ReceiverAccountId];
+            var totalDebit = req.AmountMinorUnits + req.FeeMinorUnits;
 
-            var totalDebit = new Money(cmd.AmountMinorUnits + cmd.FeeMinorUnits, currency);
-            var transferAmount = new Money(cmd.AmountMinorUnits, currency);
-
-            sender.Debit(totalDebit);
-            receiver.Credit(transferAmount);
-
-            var journal = new JournalTransaction(
-                Guid.NewGuid(), cmd.IdempotencyKey, "INTERNAL_TRANSFER", cmd.Narrative);
-
-            journal.AddEntry(sender.AccountId, EntryDirection.Debit, totalDebit);
-            journal.AddEntry(receiver.AccountId, EntryDirection.Credit, transferAmount);
-
-            if (cmd.FeeMinorUnits > 0)
+            if (!string.Equals(sender.Currency, req.Currency, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(receiver.Currency, req.Currency, StringComparison.OrdinalIgnoreCase))
             {
-                var feeAccount = accounts[cmd.FeeAccountId];
-                var feeAmount = new Money(cmd.FeeMinorUnits, currency);
-                feeAccount.Credit(feeAmount);
-                journal.AddEntry(feeAccount.AccountId, EntryDirection.Credit, feeAmount);
-                uow.Accounts.Update(feeAccount);
+                throw new DomainException("CURRENCY_MISMATCH", "Account currencies do not match transfer currency.");
             }
 
-            // Enforces SUM(DEBIT) == SUM(CREDIT) before persisting
-            journal.ValidateBalanced();
+            sender.EnsureCanDebit(totalDebit);
+            if (receiver.Status != AccountStatus.ACTIVE)
+                throw new DomainException("RECEIVER_INACTIVE", "Receiver account is not active.");
+
+            var lines = new List<(Guid AccountId, EntryDirection Direction, long Amount, string Currency)>
+            {
+                (sender.AccountId, EntryDirection.DEBIT, totalDebit, req.Currency),
+                (receiver.AccountId, EntryDirection.CREDIT, req.AmountMinorUnits, req.Currency)
+            };
+
+            if (req.FeeMinorUnits > 0)
+            {
+                var feeAcc = accounts[req.FeeAccountId];
+                lines.Add((feeAcc.AccountId, EntryDirection.CREDIT, req.FeeMinorUnits, req.Currency));
+                feeAcc.ApplyBalanceDelta(req.FeeMinorUnits);
+                uow.Accounts.Update(feeAcc);
+            }
+
+            var journal = JournalTransaction.CreateBalanced(
+                req.IdempotencyKey,
+                "INTERNAL_TRANSFER",
+                req.Narrative,
+                lines);
+
+            sender.ApplyBalanceDelta(-totalDebit);
+            receiver.ApplyBalanceDelta(req.AmountMinorUnits);
 
             uow.Accounts.Update(sender);
             uow.Accounts.Update(receiver);
             await uow.Journals.AddAsync(journal, ct);
-            await uow.LedgerEntries.AddRangeAsync(journal.Entries, ct);
 
-            var result = new InternalTransferResult(
-                journal.TransactionId,
-                "COMPLETED",
-                sender.LedgerBalance,
-                sender.AvailableBalance);
-
-            var idemRecord = await uow.IdempotencyKeys.GetLockedAsync(cmd.IdempotencyKey, ct);
-            idemRecord?.Complete(200, JsonSerializer.Serialize(result));
+            var response = new InternalTransferResponse(journal.TransactionId, "COMPLETED", sender.AvailableBalance);
+            await uow.IdempotencyKeys.CompleteAsync(req.IdempotencyKey, 200, JsonSerializer.Serialize(response), ct);
 
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return result;
+
+            return response;
         }
         catch
         {
@@ -98,4 +112,13 @@ public sealed class InternalTransferService(IUnitOfWork uow)
             throw;
         }
     }
+}
+
+public sealed class LedgerQueryService(IUnitOfWork uow) : IImmutableService<LedgerEntry>
+{
+    public Task<LedgerEntry?> GetByIdAsync(Guid id, CancellationToken ct = default) =>
+        uow.LedgerEntries.GetByIdAsync(id, ct);
+
+    public Task<IReadOnlyList<LedgerEntry>> GetAccountStatementAsync(Guid accountId, int limit = 50, CancellationToken ct = default) =>
+        uow.LedgerQueries.GetEntriesByAccountAsync(accountId, limit, ct);
 }
