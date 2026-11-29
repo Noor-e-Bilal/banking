@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
-using System.Net.Http.Json;
 using Banking.Application.Feature2_ExternalTransfers;
+using Banking.Domain.Feature2_ExternalTransfers;
 
 namespace Banking.Infrastructure.Rail;
 
@@ -12,96 +12,109 @@ public sealed class ChaosConfiguration
     public double OutOfOrderSettlementProbability { get; set; } = 0.30;
     public int MinJitterMs { get; set; } = 50;
     public int MaxJitterMs { get; set; } = 400;
+
+    public double TimeoutRate { get => TimeoutProbability; set => TimeoutProbability = value; }
+    public double DuplicateWebhookRate { get => DuplicateWebhookProbability; set => DuplicateWebhookProbability = value; }
+    public double OutOfOrderSettlementRate { get => OutOfOrderSettlementProbability; set => OutOfOrderSettlementProbability = value; }
 }
 
 /// <summary>
-/// In-process Chaos Payment Rail Simulator (simulates Raast / Instant Rail).
-/// Injects socket timeouts, duplicate webhooks, and out-of-order SETTLED callbacks
-/// before synchronous ACCEPTED returns so recovery flows can be tested deterministically.
+/// In-process Chaos Payment Rail Simulator.
+/// Implements IRailGatewayClient and keeps deterministic in-memory state for tests/workers.
 /// </summary>
-public sealed class ChaosRailSimulator(ChaosConfiguration config, IHttpClientFactory? httpClientFactory = null) : IRailGatewayClient
+public sealed class ChaosRailSimulator(ChaosConfiguration config) : IRailGatewayClient
 {
-    private readonly ConcurrentDictionary<string, RailTransferRecord> _railLedger = new();
+    private readonly ConcurrentDictionary<string, SimulatedRailRecord> _railLedger = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<RailWebhookPayload> _webhookQueue = new();
     private readonly Random _rng = new();
-    public string CallbackBaseUrl { get; set; } = "http://localhost:5000";
 
-    public async Task<RailSubmissionResult> SubmitPaymentAsync(
-        string endToEndId, string beneficiaryIban, string bic, long amountMinorUnits, string currency, CancellationToken ct)
+    public IReadOnlyCollection<RailWebhookPayload> PendingWebhooks => _webhookQueue.ToArray();
+
+    public Task<RailSubmissionResult> SubmitTransferAsync(ExternalTransfer transfer, CancellationToken ct = default)
     {
-        await Task.Delay(_rng.Next(config.MinJitterMs, config.MaxJitterMs), ct);
+        if (_railLedger.TryGetValue(transfer.EndToEndId, out var existing))
+            return Task.FromResult(new RailSubmissionResult(existing.RailReference, existing.Status != "REJECTED", existing.RejectionReason));
 
-        // Idempotent deduplication on EndToEndId at the rail boundary
-        if (_railLedger.TryGetValue(endToEndId, out var existing))
-        {
-            return new RailSubmissionResult(existing.Accepted, false, existing.RailRef, existing.Status, existing.Reason);
-        }
-
-        // Simulate receiving bank rejection
         if (_rng.NextDouble() < config.RejectProbability)
         {
-            var rej = new RailTransferRecord(false, $"RAIL-{Guid.NewGuid():N}", "REJECTED", "AC04_CLOSED_ACCOUNT", amountMinorUnits, currency);
-            _railLedger[endToEndId] = rej;
-            return new RailSubmissionResult(false, false, rej.RailRef, "REJECTED", rej.Reason);
+            var rejected = new SimulatedRailRecord(
+                transfer.EndToEndId,
+                transfer.AmountMinorUnits,
+                transfer.Currency,
+                "REJECTED",
+                $"RAIL-{Guid.NewGuid():N}",
+                "AC04_CLOSED_ACCOUNT",
+                DateOnly.FromDateTime(DateTime.UtcNow));
+            _railLedger[transfer.EndToEndId] = rejected;
+            EnqueueWebhook(transfer.RailName, transfer.EndToEndId, "REJECTED", rejected.RejectionReason);
+            return Task.FromResult(new RailSubmissionResult(rejected.RailReference, false, rejected.RejectionReason));
         }
 
-        var railRef = $"RAIL-{Guid.NewGuid():N}";
-        var record = new RailTransferRecord(true, railRef, "SETTLED", null, amountMinorUnits, currency);
-        _railLedger[endToEndId] = record;
+        var railReference = $"RAIL-{Guid.NewGuid():N}";
+        var timedOut = _rng.NextDouble() < config.TimeoutProbability;
+        var record = new SimulatedRailRecord(
+            transfer.EndToEndId,
+            transfer.AmountMinorUnits,
+            transfer.Currency,
+            "SETTLED",
+            railReference,
+            null,
+            DateOnly.FromDateTime(DateTime.UtcNow));
+        _railLedger[transfer.EndToEndId] = record;
 
-        // Bug 1 reproduction: Fire async SETTLED webhook BEFORE returning synchronous ACCEPTED
-        if (_rng.NextDouble() < config.OutOfOrderSettlementProbability && httpClientFactory is not null)
+        // Simulate async webhooks; workers/tests can drain PendingWebhooks.
+        if (_rng.NextDouble() < config.OutOfOrderSettlementProbability)
+            EnqueueWebhook(transfer.RailName, transfer.EndToEndId, "SETTLED", null);
+        else
         {
-            _ = FireWebhookAsync(endToEndId, railRef, "SETTLED", amountMinorUnits, currency);
-            await Task.Delay(120, ct); // Hold synchronous reply briefly so webhook wins the race
+            EnqueueWebhook(transfer.RailName, transfer.EndToEndId, "ACCEPTED", null);
+            EnqueueWebhook(transfer.RailName, transfer.EndToEndId, "SETTLED", null);
         }
 
-        // Bug 2 reproduction: Simulate socket timeout even though the rail actually accepted & settled it!
-        if (_rng.NextDouble() < config.TimeoutProbability)
-        {
-            return new RailSubmissionResult(false, TimedOut: true, null, "TIMEOUT", "Simulated socket timeout after rail commit");
-        }
+        if (_rng.NextDouble() < config.DuplicateWebhookProbability)
+            EnqueueWebhook(transfer.RailName, transfer.EndToEndId, "SETTLED", null);
 
-        if (httpClientFactory is not null)
-        {
-            _ = FireWebhookAsync(endToEndId, railRef, "SETTLED", amountMinorUnits, currency);
-        }
+        if (timedOut)
+            return Task.FromResult(new RailSubmissionResult(railReference, false, "TIMEOUT_UNKNOWN"));
 
-        return new RailSubmissionResult(true, false, railRef, "ACCEPTED", null);
+        return Task.FromResult(new RailSubmissionResult(railReference, true, null));
     }
 
-    public Task<RailStatusResult> InquireStatusAsync(string endToEndId, CancellationToken ct)
+    public Task<RailStatusResult> QueryStatusAsync(ExternalTransfer transfer, CancellationToken ct = default)
     {
-        if (_railLedger.TryGetValue(endToEndId, out var rec))
-            return Task.FromResult(new RailStatusResult(rec.Status, rec.RailRef, rec.Reason));
+        if (_railLedger.TryGetValue(transfer.EndToEndId, out var rec))
+            return Task.FromResult(new RailStatusResult(rec.EndToEndId, rec.Status, rec.RejectionReason));
 
-        return Task.FromResult(new RailStatusResult("NOT_FOUND", null, "Never reached rail"));
+        return Task.FromResult(new RailStatusResult(transfer.EndToEndId, "PENDING", null));
     }
 
-    public IReadOnlyList<RailSettlementLine> ExportEndOfDaySettlementFile() =>
-        _railLedger
-            .Where(kv => kv.Value.Status == "SETTLED")
-            .Select(kv => new RailSettlementLine(kv.Key, kv.Value.RailRef, kv.Value.Amount, kv.Value.Currency))
+    public Task<IReadOnlyList<RailSettlementLine>> GetSettlementReportAsync(DateOnly date, CancellationToken ct = default)
+    {
+        IReadOnlyList<RailSettlementLine> lines = _railLedger.Values
+            .Where(r => r.SettlementDate == date && r.Status == "SETTLED")
+            .Select(r => new RailSettlementLine(r.EndToEndId, r.AmountMinorUnits, r.Currency, r.SettlementDate))
             .ToList();
-
-    private async Task FireWebhookAsync(string endToEndId, string railRef, string eventType, long amount, string currency)
-    {
-        try
-        {
-            var client = httpClientFactory!.CreateClient();
-            var eventId = $"EVT-{Guid.NewGuid():N}";
-            var payload = new { RailId = "RAAST_SIM", ExternalEventId = eventId, EndToEndId = endToEndId, EventType = eventType, RailReference = railRef, Amount = amount, Currency = currency };
-
-            await client.PostAsJsonAsync($"{CallbackBaseUrl}/api/v1/webhooks/rail", payload);
-
-            // Inject duplicate webhook delivery
-            if (_rng.NextDouble() < config.DuplicateWebhookProbability)
-            {
-                await Task.Delay(50);
-                await client.PostAsJsonAsync($"{CallbackBaseUrl}/api/v1/webhooks/rail", payload);
-            }
-        }
-        catch { /* Best-effort background callback in simulator */ }
+        return Task.FromResult(lines);
     }
 
-    private sealed record RailTransferRecord(bool Accepted, string RailRef, string Status, string? Reason, long Amount, string Currency);
+    public bool TryDequeueWebhook(out RailWebhookPayload? payload) => _webhookQueue.TryDequeue(out payload);
+
+    private void EnqueueWebhook(string railName, string endToEndId, string eventType, string? reason)
+    {
+        _webhookQueue.Enqueue(new RailWebhookPayload(
+            railName,
+            $"EVT-{Guid.NewGuid():N}",
+            endToEndId,
+            eventType,
+            reason));
+    }
+
+    private sealed record SimulatedRailRecord(
+        string EndToEndId,
+        long AmountMinorUnits,
+        string Currency,
+        string Status,
+        string RailReference,
+        string? RejectionReason,
+        DateOnly SettlementDate);
 }

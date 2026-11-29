@@ -20,7 +20,9 @@ public sealed class ExternalTransfersController(
         Guid TransitAccountId,
         Guid SettlementAccountId,
         string BeneficiaryIban,
+        string RailName,
         long AmountMinorUnits,
+        long FeeMinorUnits,
         string Currency);
 
     private const long StepUpThresholdMinorUnits = 2_500_000; // 25,000.00 PKR
@@ -42,25 +44,33 @@ public sealed class ExternalTransfersController(
         // Dynamic-linked Step-Up enforcement above threshold
         if (body.AmountMinorUnits >= StepUpThresholdMinorUnits)
         {
+            StepUpChallengeIssue? challenge = null;
             if (stepUpChallengeId is null || string.IsNullOrWhiteSpace(stepUpSignature))
             {
-                var challenge = await deviceAuthService.CreateStepUpChallengeAsync(
-                    userId, deviceId, "EXTERNAL_TRANSFER", body.BeneficiaryIban, body.AmountMinorUnits, body.Currency, ct);
+                challenge = await deviceAuthService.CreateStepUpChallengeAsync(
+                    userId, deviceId.ToString(), "EXTERNAL_TRANSFER", body.BeneficiaryIban, body.AmountMinorUnits, body.Currency, ct);
 
                 throw new StepUpRequiredException(
                     challenge.ChallengeId, challenge.Nonce, challenge.CanonicalPayload, challenge.ExpiresAt);
             }
 
-            await deviceAuthService.VerifyStepUpAsync(stepUpChallengeId.Value, deviceId, stepUpSignature, ct);
+            await deviceAuthService.VerifyAndConsumeStepUpAsync(
+                deviceId.ToString(),
+                challenge!.Nonce,
+                challenge!.CanonicalPayload,
+                stepUpSignature,
+                ct);
         }
 
-        var result = await externalTransferService.InitiateAsync(new InitiateExternalTransferCommand(
+        var result = await externalTransferService.InitiateAsync(new ExternalTransferRequest(
             idempotencyKey,
             body.SenderAccountId,
             body.TransitAccountId,
             body.SettlementAccountId,
             body.BeneficiaryIban,
+            body.RailName,
             body.AmountMinorUnits,
+            body.FeeMinorUnits,
             body.Currency), ct);
 
         return Accepted(result);

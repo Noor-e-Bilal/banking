@@ -1,4 +1,5 @@
-using Banking.Domain.Entities;
+using Banking.Domain.Feature1_Ledger;
+using Banking.Domain.Feature2_ExternalTransfers;
 using Banking.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
@@ -20,7 +21,7 @@ public class LedgerInvariantTests
             Id = Guid.NewGuid(),
             TransactionId = Guid.NewGuid(),
             AccountId = Guid.NewGuid(),
-            Direction = "DEBIT",
+            Direction = EntryDirection.DEBIT,
             Amount = 5000,
             Currency = "PKR"
         };

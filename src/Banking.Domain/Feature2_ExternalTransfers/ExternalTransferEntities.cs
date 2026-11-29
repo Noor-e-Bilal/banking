@@ -164,9 +164,11 @@ public sealed class OutboxEvent : IImmutableEntity
     public string EventType { get; private set; } = string.Empty;
     public string PayloadJson { get; private set; } = string.Empty;
     public string Status { get; private set; } = "PENDING";
-    public int RetryCount { get; private set; }
+    public int Attempts { get; private set; }
+    public int RetryCount { get => Attempts; set => Attempts = value; }
     public DateTimeOffset NextAttemptAt { get; private set; }
     public string? LastError { get; private set; }
+    public DateTimeOffset? PublishedAt { get; private set; }
     public DateTimeOffset CreatedAt { get; private set; }
 
     private OutboxEvent() { }
@@ -193,7 +195,17 @@ public sealed class RailInboxEvent : IImmutableEntity
     public string PayloadJson { get; private set; } = string.Empty;
     public DateTimeOffset ReceivedAt { get; private set; }
 
-    private RailInboxEvent() { }
+    public RailInboxEvent() { }
+
+    public RailInboxEvent(string railName, string railEventId, string endToEndId, string payloadJson)
+    {
+        InboxId = Guid.NewGuid();
+        RailName = railName;
+        RailEventId = railEventId;
+        EndToEndId = endToEndId;
+        PayloadJson = payloadJson;
+        ReceivedAt = DateTimeOffset.UtcNow;
+    }
 }
 
 public enum BreakType { MISSING_IN_RAIL, MISSING_IN_LEDGER, AMOUNT_MISMATCH }

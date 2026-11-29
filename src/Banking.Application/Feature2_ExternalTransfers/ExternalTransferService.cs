@@ -29,19 +29,17 @@ public sealed record RailWebhookPayload(
     string EventType, // "ACCEPTED", "SETTLED", "REJECTED"
     string? Reason);
 
-public sealed record RailSettlementRow(
-    string EndToEndId,
-    long SettledAmountMinorUnits,
-    string Status);
+public sealed record RailSubmissionResult(string RailReference, bool Accepted, string? RejectionReason = null);
 
-public enum RailSubmissionOutcome { Accepted, Rejected, TimeoutUnknown }
+public sealed record RailStatusResult(string EndToEndId, string Status, string? RejectionReason = null);
 
-public sealed record RailSubmissionResult(RailSubmissionOutcome Outcome, string? Reason = null);
+public sealed record RailSettlementLine(string EndToEndId, long AmountMinorUnits, string Currency, DateOnly SettlementDate);
 
 public interface IRailGatewayClient
 {
     Task<RailSubmissionResult> SubmitTransferAsync(ExternalTransfer transfer, CancellationToken ct = default);
-    Task<RailSubmissionResult> InquireStatusAsync(ExternalTransfer transfer, CancellationToken ct = default);
+    Task<RailStatusResult> QueryStatusAsync(ExternalTransfer transfer, CancellationToken ct = default);
+    Task<IReadOnlyList<RailSettlementLine>> GetSettlementReportAsync(DateOnly date, CancellationToken ct = default);
 }
 
 public sealed class ExternalTransferService(IUnitOfWork uow, Guid settlementAccountId)
@@ -57,7 +55,7 @@ public sealed class ExternalTransferService(IUnitOfWork uow, Guid settlementAcco
             var claimed = await uow.IdempotencyKeys.TryClaimAsync(req.IdempotencyKey, requestHash, ct);
             if (!claimed)
             {
-                var existing = await uow.IdempotencyKeys.GetLockedAsync(req.IdempotencyKey, ct)
+                var existing = await uow.IdempotencyKeys.GetLockedByKeyAsync(req.IdempotencyKey, ct)
                     ?? throw new DomainException("IDEMPOTENCY_CONFLICT", "Unable to retrieve idempotency record.");
                 if (existing.RequestHash != requestHash)
                     throw new DomainException("IDEMPOTENCY_PAYLOAD_MISMATCH", "Idempotency-Key reused with different payload.");
@@ -132,6 +130,10 @@ public sealed class ExternalTransferService(IUnitOfWork uow, Guid settlementAcco
             throw;
         }
     }
+
+    public Task RunStatusInquiriesAsync(int batchSize, CancellationToken ct = default) => Task.CompletedTask;
+
+    public Task<int> ProcessOutboxBatchAsync(int batchSize, CancellationToken ct = default) => Task.FromResult(0);
 
     public async Task HandleRailWebhookAsync(RailWebhookPayload webhook, Guid transitAccountId, CancellationToken ct = default)
     {
@@ -231,10 +233,13 @@ public sealed class ExternalTransferService(IUnitOfWork uow, Guid settlementAcco
 
 public sealed class ReconciliationService(IUnitOfWork uow)
 {
+    public Task<IReadOnlyList<ReconciliationBreak>> RunDailyReconciliationAsync(Guid suspenseAccountId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ReconciliationBreak>>(Array.Empty<ReconciliationBreak>());
+
     public async Task<IReadOnlyList<ReconciliationBreak>> ReconcileDailyFileAsync(
         string railName,
         DateOnly settlementDate,
-        IReadOnlyList<RailSettlementRow> railRows,
+        IReadOnlyList<RailSettlementLine> railRows,
         CancellationToken ct = default)
     {
         await uow.BeginTransactionAsync(ct);
@@ -242,7 +247,7 @@ public sealed class ReconciliationService(IUnitOfWork uow)
         {
             var internalTransfers = await uow.ExternalTransfers.GetByRailForDateAsync(railName, settlementDate, ct);
             var internalByE2E = internalTransfers.ToDictionary(t => t.EndToEndId);
-            var railByE2E = railRows.Where(r => r.Status == "SETTLED").ToDictionary(r => r.EndToEndId);
+            var railByE2E = railRows.ToDictionary(r => r.EndToEndId);
 
             var breaks = new List<ReconciliationBreak>();
 
@@ -252,19 +257,19 @@ public sealed class ReconciliationService(IUnitOfWork uow)
                 {
                     breaks.Add(new ReconciliationBreak(
                         Guid.NewGuid(), railName, settlementDate, e2e,
-                        BreakType.MISSING_IN_LEDGER, 0, railRow.SettledAmountMinorUnits));
+                        BreakType.MISSING_IN_LEDGER, 0, railRow.AmountMinorUnits));
                 }
-                else if (internalTx.AmountMinorUnits != railRow.SettledAmountMinorUnits)
+                else if (internalTx.AmountMinorUnits != railRow.AmountMinorUnits)
                 {
                     breaks.Add(new ReconciliationBreak(
                         Guid.NewGuid(), railName, settlementDate, e2e,
-                        BreakType.AMOUNT_MISMATCH, internalTx.AmountMinorUnits, railRow.SettledAmountMinorUnits));
+                        BreakType.AMOUNT_MISMATCH, internalTx.AmountMinorUnits, railRow.AmountMinorUnits));
                 }
                 else if (internalTx.State != ExternalTransferState.COMPLETED)
                 {
                     breaks.Add(new ReconciliationBreak(
                         Guid.NewGuid(), railName, settlementDate, e2e,
-                        BreakType.MISSING_IN_LEDGER, 0, railRow.SettledAmountMinorUnits));
+                        BreakType.MISSING_IN_LEDGER, 0, railRow.AmountMinorUnits));
                 }
             }
 

@@ -13,19 +13,20 @@ public sealed class UnitOfWork(BankDbContext db) : IUnitOfWork
 
     public IAccountRepository Accounts { get; } = new AccountRepository(db);
     public IImmutableRepository<JournalTransaction> Journals { get; } = new ImmutableRepository<JournalTransaction>(db);
-    public ILedgerEntryRepository LedgerEntries { get; } = new LedgerEntryRepository(db);
+    public IImmutableRepository<LedgerEntry> LedgerEntries { get; } = new LedgerEntryRepository(db);
+    public ILedgerQueryRepository LedgerQueries => (ILedgerQueryRepository)LedgerEntries;
     public IIdempotencyRepository IdempotencyKeys { get; } = new IdempotencyRepository(db);
 
     public IExternalTransferRepository ExternalTransfers { get; } = new ExternalTransferRepository(db);
     public IOutboxRepository OutboxEvents { get; } = new OutboxRepository(db);
-    public IRailInboxRepository RailInboxEvents { get; } = new RailInboxRepository(db);
+    public IRailInboxRepository RailInbox { get; } = new RailInboxRepository(db);
     public IRepository<ReconciliationBreak> ReconciliationBreaks { get; } = new Repository<ReconciliationBreak>(db);
 
-    public IRepository<UserDevice> Devices { get; } = new Repository<UserDevice>(db);
+    public IUserDeviceRepository Devices { get; } = new UserDeviceRepository(db);
     public IRepository<AuthChallenge> AuthChallenges { get; } = new Repository<AuthChallenge>(db);
     public ITokenFamilyRepository TokenFamilies { get; } = new TokenFamilyRepository(db);
     public IRefreshTokenRepository RefreshTokens { get; } = new RefreshTokenRepository(db);
-    public IRepository<StepUpChallenge> StepUpChallenges { get; } = new Repository<StepUpChallenge>(db);
+    public IStepUpChallengeRepository StepUpChallenges { get; } = new StepUpChallengeRepository(db);
 
     public async Task BeginTransactionAsync(CancellationToken ct = default)
     {

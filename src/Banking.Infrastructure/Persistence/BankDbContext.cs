@@ -121,12 +121,11 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.HasIndex(x => x.EndToEndId).IsUnique();
             e.Property(x => x.SenderAccountId).HasColumnName("sender_account_id");
             e.Property(x => x.BeneficiaryIban).HasColumnName("beneficiary_iban").HasMaxLength(34);
-            e.Property(x => x.BeneficiaryBankBic).HasColumnName("beneficiary_bank_bic").HasMaxLength(16);
-            e.Property(x => x.Amount).HasColumnName("amount");
-            e.Property(x => x.Fee).HasColumnName("fee");
+            e.Property(x => x.RailName).HasColumnName("rail_name").HasMaxLength(32);
+            e.Property(x => x.AmountMinorUnits).HasColumnName("amount_minor_units");
+            e.Property(x => x.FeeMinorUnits).HasColumnName("fee_minor_units");
             e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
             e.Property(x => x.State).HasColumnName("state").HasConversion<string>().HasMaxLength(24);
-            e.Property(x => x.RailReference).HasColumnName("rail_reference").HasMaxLength(128);
             e.Property(x => x.FailureReason).HasColumnName("failure_reason");
             e.Property(x => x.InquiryAttempts).HasColumnName("inquiry_attempts");
             e.Property(x => x.NextInquiryAt).HasColumnName("next_inquiry_at");
@@ -138,17 +137,17 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
         b.Entity<OutboxEvent>(e =>
         {
             e.ToTable("outbox_events");
-            e.HasKey(x => x.EventId);
-            e.Property(x => x.EventId).HasColumnName("event_id");
+            e.HasKey(x => x.OutboxId);
+            e.Property(x => x.OutboxId).HasColumnName("outbox_id");
             e.Property(x => x.AggregateType).HasColumnName("aggregate_type").HasMaxLength(64);
             e.Property(x => x.AggregateId).HasColumnName("aggregate_id");
             e.Property(x => x.EventType).HasColumnName("event_type").HasMaxLength(64);
             e.Property(x => x.PayloadJson).HasColumnName("payload_json").HasColumnType("jsonb");
             e.Property(x => x.Status).HasColumnName("status").HasMaxLength(16);
-            e.Property(x => x.RetryCount).HasColumnName("retry_count");
+            e.Property(x => x.Attempts).HasColumnName("attempts");
             e.Property(x => x.NextAttemptAt).HasColumnName("next_attempt_at");
+            e.Property(x => x.LastError).HasColumnName("last_error");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
-            e.Property(x => x.PublishedAt).HasColumnName("published_at");
             e.HasIndex(x => new { x.Status, x.NextAttemptAt });
         });
 
@@ -157,12 +156,11 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.ToTable("rail_inbox_events");
             e.HasKey(x => x.InboxId);
             e.Property(x => x.InboxId).HasColumnName("inbox_id");
-            e.Property(x => x.RailId).HasColumnName("rail_id").HasMaxLength(32);
-            e.Property(x => x.ExternalEventId).HasColumnName("external_event_id").HasMaxLength(128);
-            e.HasIndex(x => new { x.RailId, x.ExternalEventId }).IsUnique();
+            e.Property(x => x.RailName).HasColumnName("rail_name").HasMaxLength(32);
+            e.Property(x => x.RailEventId).HasColumnName("rail_event_id").HasMaxLength(128);
+            e.HasIndex(x => new { x.RailName, x.RailEventId }).IsUnique();
             e.Property(x => x.EndToEndId).HasColumnName("end_to_end_id").HasMaxLength(64);
-            e.Property(x => x.EventType).HasColumnName("event_type").HasMaxLength(32);
-            e.Property(x => x.RawPayload).HasColumnName("raw_payload").HasColumnType("jsonb");
+            e.Property(x => x.PayloadJson).HasColumnName("payload_json").HasColumnType("jsonb");
             e.Property(x => x.ReceivedAt).HasColumnName("received_at");
         });
 
@@ -171,17 +169,14 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.ToTable("reconciliation_breaks");
             e.HasKey(x => x.BreakId);
             e.Property(x => x.BreakId).HasColumnName("break_id");
+            e.Property(x => x.RailName).HasColumnName("rail_name").HasMaxLength(32);
             e.Property(x => x.SettlementDate).HasColumnName("settlement_date");
             e.Property(x => x.EndToEndId).HasColumnName("end_to_end_id").HasMaxLength(64);
             e.Property(x => x.BreakType).HasColumnName("break_type").HasConversion<string>().HasMaxLength(32);
-            e.Property(x => x.InternalAmount).HasColumnName("internal_amount");
-            e.Property(x => x.RailAmount).HasColumnName("rail_amount");
-            e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
+            e.Property(x => x.ExpectedAmount).HasColumnName("expected_amount");
+            e.Property(x => x.ActualAmount).HasColumnName("actual_amount");
             e.Property(x => x.Status).HasColumnName("status").HasMaxLength(16);
-            e.Property(x => x.AssignedOwner).HasColumnName("assigned_owner").HasMaxLength(64);
-            e.Property(x => x.ResolutionNotes).HasColumnName("resolution_notes");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
-            e.Property(x => x.ResolvedAt).HasColumnName("resolved_at");
         });
 
         b.Entity<UserDevice>(e =>
@@ -190,7 +185,6 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.HasKey(x => x.DeviceId);
             e.Property(x => x.DeviceId).HasColumnName("device_id");
             e.Property(x => x.UserId).HasColumnName("user_id");
-            e.Property(x => x.Platform).HasColumnName("platform").HasMaxLength(16);
             e.Property(x => x.PublicKeyPem).HasColumnName("public_key_pem");
             e.Property(x => x.KeyVersion).HasColumnName("key_version");
             e.Property(x => x.KeyStatus).HasColumnName("key_status").HasConversion<string>().HasMaxLength(24);
@@ -207,6 +201,8 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.Nonce).HasColumnName("nonce").HasMaxLength(128);
             e.Property(x => x.ExpiresAt).HasColumnName("expires_at");
             e.Property(x => x.Consumed).HasColumnName("consumed");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.HasIndex(x => x.Nonce).IsUnique();
         });
 
         b.Entity<TokenFamily>(e =>
@@ -217,10 +213,9 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.UserId).HasColumnName("user_id");
             e.Property(x => x.DeviceId).HasColumnName("device_id");
             e.Property(x => x.KeyVersion).HasColumnName("key_version");
-            e.Property(x => x.Revoked).HasColumnName("revoked");
+            e.Property(x => x.IsRevoked).HasColumnName("is_revoked");
             e.Property(x => x.RevocationReason).HasColumnName("revocation_reason");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
-            e.Property(x => x.RevokedAt).HasColumnName("revoked_at");
         });
 
         b.Entity<RefreshToken>(e =>
@@ -245,13 +240,14 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.ChallengeId).HasColumnName("challenge_id");
             e.Property(x => x.UserId).HasColumnName("user_id");
             e.Property(x => x.DeviceId).HasColumnName("device_id");
-            e.Property(x => x.ActionType).HasColumnName("action_type").HasMaxLength(32);
-            e.Property(x => x.TargetId).HasColumnName("target_id").HasMaxLength(128);
+            e.Property(x => x.Action).HasColumnName("action").HasMaxLength(64);
+            e.Property(x => x.BeneficiaryIban).HasColumnName("beneficiary_iban").HasMaxLength(34);
             e.Property(x => x.AmountMinorUnits).HasColumnName("amount_minor_units");
+            e.Property(x => x.Currency).HasColumnName("currency").HasMaxLength(3);
             e.Property(x => x.Nonce).HasColumnName("nonce").HasMaxLength(128);
-            e.Property(x => x.ExpectedPayloadHash).HasColumnName("expected_payload_hash").HasMaxLength(64);
             e.Property(x => x.ExpiresAt).HasColumnName("expires_at");
-            e.Property(x => x.Consumed).HasColumnName("consumed");
+            e.Property(x => x.IsConsumed).HasColumnName("is_consumed");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
         });
     }
 }

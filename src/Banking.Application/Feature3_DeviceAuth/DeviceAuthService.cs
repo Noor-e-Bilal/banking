@@ -13,13 +13,16 @@ public interface ICryptoVerifier
 
 public sealed record AuthTokenPair(string AccessToken, string RefreshToken, int ExpiresInSeconds);
 
+public sealed record StepUpChallengeIssue(
+    Guid ChallengeId, string Nonce, string CanonicalPayload, DateTimeOffset ExpiresAt);
+
 public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
 {
     private static readonly TimeSpan AccessTokenTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RefreshTokenTtl = TimeSpan.FromDays(7);
     private static readonly TimeSpan ParallelRefreshGraceWindow = TimeSpan.FromSeconds(10);
 
-    public async Task RegisterDeviceAsync(Guid userId, string deviceId, string publicKeyPem, CancellationToken ct = default)
+    public async Task<string> RegisterDeviceAsync(Guid userId, string deviceId, string publicKeyPem, CancellationToken ct = default)
     {
         await uow.BeginTransactionAsync(ct);
         try
@@ -32,6 +35,7 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
             await uow.Devices.AddAsync(device, ct);
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
+            return deviceId;
         }
         catch
         {
@@ -47,7 +51,7 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var device = await uow.Devices.GetByDeviceIdAsync(deviceId, ct)
+            var device = await uow.Devices.GetLockedByDeviceIdAsync(deviceId, ct)
                 ?? throw new DomainException("DEVICE_NOT_FOUND", "Unknown device.");
 
             if (device.KeyStatus != DeviceKeyStatus.ACTIVE)
@@ -90,7 +94,7 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
             var token = await uow.RefreshTokens.GetLockedByHashAsync(incomingHash, ct)
                 ?? throw new DomainException("INVALID_REFRESH_TOKEN", "Refresh token not recognized.");
 
-            var family = await uow.TokenFamilies.GetLockedByIdAsync(token.FamilyId, ct)
+            var family = await uow.TokenFamilies.LockFamilyAsync(token.FamilyId, ct)
                 ?? throw new DomainException("FAMILY_NOT_FOUND", "Token family missing.");
 
             if (family.IsRevoked)
@@ -113,7 +117,7 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
             {
                 if (token.IsWithinParallelGraceWindow(now, ParallelRefreshGraceWindow))
                 {
-                    var child = await uow.RefreshTokens.GetByParentHashAsync(token.TokenHash, ct);
+                    var child = await uow.RefreshTokens.GetChildByParentHashAsync(token.TokenHash, ct);
                     if (child is not null && !child.IsUsed)
                     {
                         var freshJwt = crypto.MintAccessToken(family.UserId, family.DeviceId, family.FamilyId, family.KeyVersion, AccessTokenTtl);
@@ -181,21 +185,29 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         }
     }
 
-    public async Task<string> CreateStepUpChallengeAsync(
-        Guid userId, string deviceId, string action, string canonicalPayload, CancellationToken ct = default)
+    public async Task<AuthChallenge> IssueLoginChallengeAsync(string deviceId, CancellationToken ct = default)
     {
         var nonce = GenerateOpaqueToken()[..24];
-        var expectedHash = HashingHelper.ComputeSha256($"{canonicalPayload}|{nonce}");
+        var challenge = new AuthChallenge(Guid.NewGuid(), Guid.Parse(deviceId), nonce, DateTimeOffset.UtcNow.AddMinutes(5));
+        await uow.AuthChallenges.AddAsync(challenge, ct);
+        await uow.SaveChangesAsync(ct);
+        await uow.CommitAsync(ct);
+        return challenge;
+    }
+
+    public async Task<StepUpChallengeIssue> CreateStepUpChallengeAsync(
+        Guid userId, string deviceId, string action, string beneficiaryIban, long amountMinorUnits, string currency, CancellationToken ct = default)
+    {
+        var challenge = StepUpChallenge.Create(
+            userId, deviceId, action, beneficiaryIban, amountMinorUnits, currency, TimeSpan.FromMinutes(5));
 
         await uow.BeginTransactionAsync(ct);
         try
         {
-            var challenge = new StepUpChallenge(
-                nonce, userId, deviceId, action, expectedHash, DateTimeOffset.UtcNow.AddSeconds(60));
             await uow.StepUpChallenges.AddAsync(challenge, ct);
             await uow.SaveChangesAsync(ct);
             await uow.CommitAsync(ct);
-            return nonce;
+            return new StepUpChallengeIssue(challenge.ChallengeId, challenge.Nonce, challenge.CanonicalPayload(), challenge.ExpiresAt);
         }
         catch
         {

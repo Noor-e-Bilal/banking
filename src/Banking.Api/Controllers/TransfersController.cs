@@ -29,7 +29,7 @@ public sealed class TransfersController(
         if (string.IsNullOrWhiteSpace(idempotencyKey))
             return BadRequest(new { errorCode = "MISSING_IDEMPOTENCY_KEY", message = "Idempotency-Key header is required." });
 
-        var result = await transferService.ExecuteAsync(new InternalTransferCommand(
+        var result = await transferService.ExecuteAsync(new InternalTransferRequest(
             idempotencyKey,
             body.SenderAccountId,
             body.ReceiverAccountId,

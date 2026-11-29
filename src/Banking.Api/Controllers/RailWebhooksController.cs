@@ -19,12 +19,12 @@ public sealed class RailWebhooksController(ExternalTransferService externalTrans
     [HttpPost]
     public async Task<IActionResult> HandleRailCallback([FromBody] RailWebhookDto webhook, CancellationToken ct)
     {
-        await externalTransferService.HandleRailWebhookAsync(new RailWebhookEventCommand(
+        await externalTransferService.HandleRailWebhookAsync(new RailWebhookPayload(
             webhook.RailName,
             webhook.ExternalEventId,
             webhook.EndToEndId,
             webhook.EventType,
-            webhook.ReasonCode), ct);
+            webhook.ReasonCode), Guid.Empty, ct);
 
         return Ok(new { acknowledged = true });
     }

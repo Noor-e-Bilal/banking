@@ -27,7 +27,7 @@ public sealed class AuthController(DeviceAuthService authService) : ControllerBa
     [AllowAnonymous]
     public async Task<IActionResult> RequestChallenge([FromBody] ChallengeDto body, CancellationToken ct)
     {
-        var challenge = await authService.IssueLoginChallengeAsync(body.DeviceId, ct);
+        var challenge = await authService.IssueLoginChallengeAsync(body.DeviceId.ToString(), ct);
         return Ok(challenge);
     }
 
@@ -35,7 +35,11 @@ public sealed class AuthController(DeviceAuthService authService) : ControllerBa
     [AllowAnonymous]
     public async Task<IActionResult> Login([FromBody] LoginDto body, CancellationToken ct)
     {
-        var tokens = await authService.LoginWithDeviceSignatureAsync(body.DeviceId, body.ChallengeId, body.SignatureBase64, ct);
+        var tokens = await authService.LoginWithDeviceSignatureAsync(
+            body.DeviceId.ToString(),
+            body.ChallengeId.ToString(),
+            body.SignatureBase64,
+            ct);
         return Ok(tokens);
     }
 
@@ -43,7 +47,7 @@ public sealed class AuthController(DeviceAuthService authService) : ControllerBa
     [AllowAnonymous]
     public async Task<IActionResult> Refresh([FromBody] RefreshDto body, CancellationToken ct)
     {
-        var tokens = await authService.RotateRefreshTokenAsync(body.RefreshToken, ct);
+        var tokens = await authService.RotateRefreshTokenAsync(body.RefreshToken, Guid.Empty.ToString(), ct);
         return Ok(tokens);
     }
 
@@ -51,7 +55,7 @@ public sealed class AuthController(DeviceAuthService authService) : ControllerBa
     [AllowAnonymous]
     public async Task<IActionResult> RekeyDevice([FromBody] RekeyDeviceDto body, CancellationToken ct)
     {
-        await authService.RekeyDeviceAsync(body.DeviceId, body.NewPublicKeyPem, body.SecondaryVerificationProof, ct);
+        await authService.RekeyDeviceAsync(body.DeviceId.ToString(), body.NewPublicKeyPem, bool.Parse(body.SecondaryVerificationProof), ct);
         return Ok(new { status = "REKEYED" });
     }
 

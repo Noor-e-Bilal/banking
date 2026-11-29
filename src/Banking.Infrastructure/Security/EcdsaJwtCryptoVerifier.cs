@@ -37,12 +37,12 @@ public sealed class EcdsaJwtCryptoVerifier : ICryptoVerifier
         }
     }
 
-    public string IssueShortLivedAccessToken(Guid userId, Guid deviceId, Guid familyId, int keyVersion, TimeSpan ttl)
+    public string MintAccessToken(Guid userId, string deviceId, Guid familyId, int keyVersion, TimeSpan ttl)
     {
         var claims = new[]
         {
             new Claim(JwtRegisteredClaimNames.Sub, userId.ToString()),
-            new Claim("device_id", deviceId.ToString()),
+            new Claim("device_id", deviceId),
             new Claim("family_id", familyId.ToString()),
             new Claim("key_version", keyVersion.ToString()),
             new Claim("amr", "hwk,bio")
@@ -58,11 +58,5 @@ public sealed class EcdsaJwtCryptoVerifier : ICryptoVerifier
             signingCredentials: creds);
 
         return new JwtSecurityTokenHandler().WriteToken(token);
-    }
-
-    public string GenerateSecureRandomToken(int byteLength = 32)
-    {
-        var bytes = RandomNumberGenerator.GetBytes(byteLength);
-        return Convert.ToBase64String(bytes);
     }
 }
