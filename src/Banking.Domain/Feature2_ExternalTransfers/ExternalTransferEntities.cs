@@ -30,6 +30,8 @@ public sealed class ExternalTransfer
     public string EndToEndId { get; set; } = string.Empty;
     public string IdempotencyKey { get; set; } = string.Empty;
     public Guid SenderAccountId { get; set; }
+    public Guid TransitAccountId { get; set; }
+    public Guid SettlementAccountId { get; set; }
     public string BeneficiaryIban { get; set; } = string.Empty;
     public string RailName { get; set; } = string.Empty;
     public long AmountMinorUnits { get; set; }

@@ -13,7 +13,7 @@ public sealed class OutboxRelayHostedService(
         {
             try
             {
-                using var scope = scopeFactory.CreateScope();
+                await using var scope = scopeFactory.CreateAsyncScope();
                 var service = scope.ServiceProvider.GetRequiredService<ExternalTransferService>();
                 int processed = await service.ProcessOutboxBatchAsync(batchSize: 25, stoppingToken);
                 if (processed == 0)

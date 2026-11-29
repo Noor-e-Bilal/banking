@@ -1,4 +1,5 @@
 using Banking.Application.Feature2_ExternalTransfers;
+using Banking.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -24,7 +25,7 @@ public sealed class RailWebhooksController(ExternalTransferService externalTrans
             webhook.ExternalEventId,
             webhook.EndToEndId,
             webhook.EventType,
-            webhook.ReasonCode), Guid.Empty, ct);
+            webhook.ReasonCode), DatabaseSeeder.TransitAccountId, ct);
 
         return Ok(new { acknowledged = true });
     }

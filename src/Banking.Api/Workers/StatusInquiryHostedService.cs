@@ -13,7 +13,7 @@ public sealed class StatusInquiryHostedService(
         {
             try
             {
-                using var scope = scopeFactory.CreateScope();
+                await using var scope = scopeFactory.CreateAsyncScope();
                 var service = scope.ServiceProvider.GetRequiredService<ExternalTransferService>();
                 await service.RunStatusInquiriesAsync(batchSize: 20, stoppingToken);
             }

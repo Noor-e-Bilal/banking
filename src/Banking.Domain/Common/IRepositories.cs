@@ -87,6 +87,11 @@ public interface IRefreshTokenRepository : IRepository<RefreshToken>
     Task<RefreshToken?> GetChildByParentHashAsync(string parentHash, CancellationToken ct = default);
 }
 
+public interface IAuthChallengeRepository : IRepository<AuthChallenge>
+{
+    Task<AuthChallenge?> GetLockedByNonceAsync(string nonce, CancellationToken ct = default);
+}
+
 public interface IUserDeviceRepository : IRepository<UserDevice>
 {
     Task<UserDevice?> GetByDeviceIdAsync(string deviceId, CancellationToken ct = default);

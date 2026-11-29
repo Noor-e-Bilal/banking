@@ -61,6 +61,13 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
             if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, payloadToVerify, signatureBase64))
                 throw new DomainException("INVALID_SIGNATURE", "Hardware key signature verification failed.");
 
+            var authChallenge = await uow.AuthChallenges.GetLockedByNonceAsync(challengeNonce, ct)
+                ?? throw new DomainException("INVALID_AUTH_CHALLENGE", "Auth challenge not found.");
+            if (authChallenge.Consumed || authChallenge.ExpiresAt <= now || authChallenge.DeviceId != deviceId)
+                throw new DomainException("INVALID_AUTH_CHALLENGE", "Auth challenge expired, already consumed, or bound to another device.");
+            authChallenge.MarkConsumed();
+            uow.AuthChallenges.Update(authChallenge);
+
             var family = new TokenFamily(Guid.NewGuid(), device.UserId, device.DeviceId, device.KeyVersion);
             await uow.TokenFamilies.AddAsync(family, ct);
 
@@ -118,12 +125,11 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
                 if (token.IsWithinParallelGraceWindow(now, ParallelRefreshGraceWindow))
                 {
                     var child = await uow.RefreshTokens.GetChildByParentHashAsync(token.TokenHash, ct);
-                    if (child is not null && !child.IsUsed)
+                    if (child is not null && !child.IsUsed && !string.IsNullOrEmpty(token.ReplacedByRawToken))
                     {
                         var freshJwt = crypto.MintAccessToken(family.UserId, family.DeviceId, family.FamilyId, family.KeyVersion, AccessTokenTtl);
                         await uow.CommitAsync(ct);
-                        // Return already-minted child token hash placeholder or fresh access token
-                        return new AuthTokenPair(freshJwt, child.TokenHash, (int)AccessTokenTtl.TotalSeconds);
+                        return new AuthTokenPair(freshJwt, token.ReplacedByRawToken!, (int)AccessTokenTtl.TotalSeconds);
                     }
                 }
 
@@ -135,10 +141,10 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
                 throw new DomainException("TOKEN_REUSE_COMPROMISE", "Refresh token replay detected; entire session family revoked.");
             }
 
-            token.MarkUsed(now);
+            var nextRawRefresh = GenerateOpaqueToken();
+            token.MarkUsed(now, nextRawRefresh);
             uow.RefreshTokens.Update(token);
 
-            var nextRawRefresh = GenerateOpaqueToken();
             var nextHash = HashingHelper.ComputeSha256(nextRawRefresh);
             var nextToken = new RefreshToken(nextHash, family.FamilyId, token.TokenHash, now.Add(RefreshTokenTtl));
             await uow.RefreshTokens.AddAsync(nextToken, ct);
@@ -188,11 +194,20 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
     public async Task<AuthChallenge> IssueLoginChallengeAsync(string deviceId, CancellationToken ct = default)
     {
         var nonce = GenerateOpaqueToken()[..24];
-        var challenge = new AuthChallenge(Guid.NewGuid(), Guid.Parse(deviceId), nonce, DateTimeOffset.UtcNow.AddMinutes(5));
-        await uow.AuthChallenges.AddAsync(challenge, ct);
-        await uow.SaveChangesAsync(ct);
-        await uow.CommitAsync(ct);
-        return challenge;
+        var challenge = new AuthChallenge(Guid.NewGuid(), deviceId, nonce, DateTimeOffset.UtcNow.AddMinutes(5));
+        await uow.BeginTransactionAsync(ct);
+        try
+        {
+            await uow.AuthChallenges.AddAsync(challenge, ct);
+            await uow.SaveChangesAsync(ct);
+            await uow.CommitAsync(ct);
+            return challenge;
+        }
+        catch
+        {
+            await uow.RollbackAsync(ct);
+            throw;
+        }
     }
 
     public async Task<StepUpChallengeIssue> CreateStepUpChallengeAsync(
@@ -225,11 +240,11 @@ public sealed class DeviceAuthService(IUnitOfWork uow, ICryptoVerifier crypto)
         var challenge = await uow.StepUpChallenges.GetLockedByNonceAsync(nonce, ct)
             ?? throw new DomainException("INVALID_STEP_UP_NONCE", "Step-up challenge not found.");
 
-        var recomputedHash = HashingHelper.ComputeSha256($"{canonicalPayload}|{nonce}");
+        var recomputedHash = HashingHelper.ComputeSha256(canonicalPayload);
         if (!string.Equals(challenge.ExpectedPayloadHash, recomputedHash, StringComparison.Ordinal))
             throw new DomainException("STEP_UP_PAYLOAD_TAMPERED", "Step-up signature does not match transaction parameters.");
 
-        if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, recomputedHash, signatureBase64))
+        if (!crypto.VerifyEcdsaP256Signature(device.PublicKeyPem, canonicalPayload, signatureBase64))
             throw new DomainException("INVALID_STEP_UP_SIGNATURE", "Hardware signature verification failed.");
 
         challenge.Consume(DateTimeOffset.UtcNow);

@@ -14,14 +14,24 @@ public sealed class AccountRepository(BankDbContext db) : Repository<Account>(db
         var sortedIds = accountIds.Distinct().OrderBy(id => id).ToArray();
         if (sortedIds.Length == 0) return new Dictionary<Guid, Account>();
 
-        var locked = await Db.Accounts
-            .FromSqlInterpolated($"""
-                SELECT * FROM accounts
-                WHERE account_id = ANY({sortedIds})
-                ORDER BY account_id ASC
-                FOR UPDATE
-                """)
-            .ToListAsync(ct);
+        List<Account> locked;
+        if (!Db.Database.IsRelational())
+        {
+            var idList = sortedIds.ToList();
+            locked = await Db.Accounts.Where(a => idList.Contains(a.AccountId)).ToListAsync(ct);
+            locked = locked.OrderBy(a => a.AccountId).ToList();
+        }
+        else
+        {
+            locked = await Db.Accounts
+                .FromSqlInterpolated($"""
+                    SELECT * FROM accounts
+                    WHERE account_id = ANY({sortedIds})
+                    ORDER BY account_id ASC
+                    FOR UPDATE
+                    """)
+                .ToListAsync(ct);
+        }
 
         if (locked.Count != sortedIds.Length)
             throw new Banking.Domain.Common.DomainException("ACCOUNT_NOT_FOUND", "One or more accounts do not exist.");
@@ -58,6 +68,15 @@ public sealed class IdempotencyRepository(BankDbContext db) : Repository<Idempot
 {
     public async Task<bool> TryClaimAsync(string key, string requestHash, CancellationToken ct = default)
     {
+        if (!db.Database.IsRelational())
+        {
+            if (await Db.IdempotencyKeys.AnyAsync(x => x.IdempotencyKey == key, ct))
+                return false;
+            await Db.IdempotencyKeys.AddAsync(new IdempotencyRecord(key, requestHash), ct);
+            await Db.SaveChangesAsync(ct);
+            return true;
+        }
+
         var rows = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO idempotency_keys (idempotency_key, request_hash, status, created_at)
             VALUES ({key}, {requestHash}, 'IN_PROGRESS', NOW())
@@ -69,17 +88,30 @@ public sealed class IdempotencyRepository(BankDbContext db) : Repository<Idempot
     public Task<IdempotencyRecord?> GetLockedByKeyAsync(string key, CancellationToken ct = default) =>
         GetLockedAsync(key, ct);
 
-    public async Task<IdempotencyRecord?> GetLockedAsync(string key, CancellationToken ct = default) =>
-        await Db.IdempotencyKeys
+    public async Task<IdempotencyRecord?> GetLockedAsync(string key, CancellationToken ct = default)
+    {
+        if (!db.Database.IsRelational())
+            return await Db.IdempotencyKeys.FirstOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+
+        return await Db.IdempotencyKeys
             .FromSqlInterpolated($"""
                 SELECT * FROM idempotency_keys
                 WHERE idempotency_key = {key}
                 FOR UPDATE
                 """)
             .FirstOrDefaultAsync(ct);
+    }
 
     public async Task CompleteAsync(string key, int responseCode, string responseBody, CancellationToken ct = default)
     {
+        if (!db.Database.IsRelational())
+        {
+            var rec = await Db.IdempotencyKeys.FirstOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+            rec?.Complete(responseCode, responseBody);
+            await Db.SaveChangesAsync(ct);
+            return;
+        }
+
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE idempotency_keys
             SET status = 'COMPLETED', response_code = {responseCode}, response_body = {responseBody}::jsonb
@@ -192,6 +224,18 @@ public sealed class RailInboxRepository(BankDbContext db) : ImmutableRepository<
         var evt = new RailInboxEvent(railName, railEventId, endToEndId, payloadJson);
         return TryRecordEventAsync(evt, ct);
     }
+}
+
+public sealed class AuthChallengeRepository(BankDbContext db) : Repository<AuthChallenge>(db), IAuthChallengeRepository
+{
+    public async Task<AuthChallenge?> GetLockedByNonceAsync(string nonce, CancellationToken ct = default) =>
+        await Db.AuthChallenges
+            .FromSqlInterpolated($"""
+                SELECT * FROM auth_challenges
+                WHERE nonce = {nonce}
+                FOR UPDATE
+                """)
+            .FirstOrDefaultAsync(ct);
 }
 
 public sealed class TokenFamilyRepository(BankDbContext db) : Repository<TokenFamily>(db), ITokenFamilyRepository

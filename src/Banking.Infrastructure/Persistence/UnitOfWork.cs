@@ -23,7 +23,7 @@ public sealed class UnitOfWork(BankDbContext db) : IUnitOfWork
     public IRepository<ReconciliationBreak> ReconciliationBreaks { get; } = new Repository<ReconciliationBreak>(db);
 
     public IUserDeviceRepository Devices { get; } = new UserDeviceRepository(db);
-    public IRepository<AuthChallenge> AuthChallenges { get; } = new Repository<AuthChallenge>(db);
+    public IAuthChallengeRepository AuthChallenges { get; } = new AuthChallengeRepository(db);
     public ITokenFamilyRepository TokenFamilies { get; } = new TokenFamilyRepository(db);
     public IRefreshTokenRepository RefreshTokens { get; } = new RefreshTokenRepository(db);
     public IStepUpChallengeRepository StepUpChallenges { get; } = new StepUpChallengeRepository(db);

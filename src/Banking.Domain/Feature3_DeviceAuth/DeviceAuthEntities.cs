@@ -97,7 +97,11 @@ public sealed class RefreshToken
     public bool IsWithinParallelGraceWindow(DateTimeOffset now, TimeSpan graceWindow) =>
         UsedAt.HasValue && (now - UsedAt.Value) <= graceWindow;
 
-    public void MarkUsed(DateTimeOffset now) => UsedAt = now;
+    public void MarkUsed(DateTimeOffset now, string replacedByRawToken)
+    {
+        UsedAt = now;
+        ReplacedByRawToken = replacedByRawToken;
+    }
 }
 
 public sealed class StepUpChallenge
@@ -173,7 +177,7 @@ public sealed class StepUpChallenge
 public sealed class AuthChallenge
 {
     public Guid ChallengeId { get; set; }
-    public Guid DeviceId { get; set; }
+    public string DeviceId { get; set; } = string.Empty;
     public string Nonce { get; set; } = string.Empty;
     public bool Consumed { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
@@ -181,7 +185,7 @@ public sealed class AuthChallenge
 
     public AuthChallenge() { }
 
-    public AuthChallenge(Guid challengeId, Guid deviceId, string nonce, DateTimeOffset expiresAt)
+    public AuthChallenge(Guid challengeId, string deviceId, string nonce, DateTimeOffset expiresAt)
     {
         ChallengeId = challengeId;
         DeviceId = deviceId;

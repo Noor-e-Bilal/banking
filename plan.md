@@ -1,95 +1,54 @@
-# Banking Engine: Single-Pass Repair & Completion Guide for AI Agent
+Perform a complete, single-pass fix across the solution to resolve all 10 identified runtime/logic bugs, configure EF Core constraints + idempotent startup seeding, add full xUnit test coverage for all 3 features, and generate the React Native / React Native Web client (`client-rnw/`).
 
-## Context & Goal
-This repository (`Banking.sln`) already contains the partial C# implementation across `Banking.Domain`, `Banking.Application`, `Banking.Infrastructure`, `Banking.Api`, and `Banking.Tests`.
-**Do NOT rewrite from scratch.** Inspect the existing files, resolve all remaining build errors, configure EF Core constraints + an idempotent `DatabaseSeeder` (no external `init.sql`), add the `client-rnw/` React Native Web client, and verify `dotnet build` and `dotnet test` pass with **0 errors**.
+### 1. Fix `Banking.Domain` & `Banking.Infrastructure` Persistence
+- In `src/Banking.Domain/Feature3_DeviceAuth/DeviceAuthEntities.cs`:
+  - Update `RefreshToken.MarkUsed(DateTimeOffset now, string replacedByRawToken)` so it sets both `UsedAt = now` and `ReplacedByRawToken = replacedByRawToken`.
+  - Change `AuthChallenge.DeviceId` from `Guid` to `string` to match `UserDevice.DeviceId` and `TokenFamily.DeviceId`.
+- In `src/Banking.Infrastructure/Persistence/BankDbContext.cs`:
+  - Add EF Core Fluent API check constraints in `OnModelCreating`:
+    - `accounts`: `HasCheckConstraint("chk_overdraft_non_negative", "overdraft_limit >= 0")` and `HasCheckConstraint("chk_available_balance_non_negative", "(ledger_balance - pending_holds + overdraft_limit) >= 0")`.
+    - `ledger_entries`: `HasCheckConstraint("chk_ledger_amount_positive", "amount > 0")`.
+    - `external_transfers`: `HasCheckConstraint("chk_ext_amount_positive", "amount_minor_units > 0")`.
+- Create `src/Banking.Infrastructure/Persistence/DatabaseSeeder.cs` with `InitializeAndSeedAsync(BankDbContext db, CancellationToken ct = default)`:
+  - Call `bool createdNow = await db.Database.EnsureCreatedAsync(ct);` (creates DB, tables, and constraints if missing; skips if DB already exists).
+  - Execute idempotent PostgreSQL trigger DDL (`CREATE OR REPLACE FUNCTION prevent_ledger_mutation() ... DROP TRIGGER IF EXISTS trg_immutable_ledger_entries ON ledger_entries; CREATE TRIGGER trg_immutable_ledger_entries BEFORE UPDATE OR DELETE ON ledger_entries FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();`).
+  - If `!createdNow && await db.Accounts.AnyAsync(ct)` return early; otherwise seed system accounts (`FeeIncome` `11111111-1111-1111-1111-111111111111`, `Transit` `22222222-2222-2222-2222-222222222222`, `Settlement` `44444444-4444-4444-4444-444444444444`, `Suspense` `33333333-3333-3333-3333-333333333333`) and demo customer accounts (`Alice` `aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa` with `10,000,000` balance and `500,000` overdraft; `Bob` `bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb` with `5,000,000` balance).
 
----
+### 2. Fix `ExternalTransferService` & `ReconciliationService` (`Banking.Application`)
+- Inject `IRailGatewayClient railClient` into `ExternalTransferService(IUnitOfWork uow, IRailGatewayClient railClient, Guid settlementAccountId)`.
+- Support optional step-up verification inside `ExternalTransferService.InitiateAsync` (passing `DeviceId`, `StepUpNonce`, `StepUpSignature`) so step-up challenge consumption commits atomically with the ledger debit.
+- Implement `ProcessOutboxBatchAsync(int batchSize, CancellationToken ct)`:
+  - Claim pending outbox rows (`uow.OutboxEvents.ClaimPendingBatchAsync`), load locked `ExternalTransfer`, call `transfer.MarkSubmitted()`, and invoke `railClient.SubmitTransferAsync(transfer, ct)`.
+  - If `!result.Accepted && result.RejectionReason == "TIMEOUT_UNKNOWN"` (or `TimeoutException`), call `transfer.MarkUnknownWithBackoff(DateTimeOffset.UtcNow, Random.Shared.Next(1, 5))` (never auto-reversing!) and mark outbox event published.
+  - If `!result.Accepted` (explicit rejection), transition to `Rejected`, post reversal ledger entry (`Transit -> Sender`), and call `transfer.MarkReversed()`.
+  - If `result.Accepted`, call `transfer.TryMarkAccepted()` and mark outbox event published.
+- Implement `RunStatusInquiriesAsync(int batchSize, CancellationToken ct)`:
+  - Claim due `UNKNOWN` transfers (`uow.ExternalTransfers.ClaimDueUnknownForInquiryAsync`), query `railClient.QueryStatusAsync`, settle (`Transit -> Settlement` + `MarkCompleted`) on `"SETTLED"`, reverse (`Transit -> Sender` + `MarkReversed`) on `"REJECTED"`, or call `transfer.MarkUnknownWithBackoff(DateTimeOffset.UtcNow, Random.Shared.Next(1, 5))` on `"PENDING"`.
+- Implement `ReconciliationService.RunDailyReconciliationAsync(Guid suspenseAccountId, CancellationToken ct)` by fetching `railClient.GetSettlementReportAsync(DateOnly.FromDateTime(DateTime.UtcNow), ct)` and delegating to `ReconcileDailyFileAsync`.
 
-## 1. Exact Root Causes of Current Compiler Errors (Fix First)
+### 3. Fix `DeviceAuthService` (`Banking.Application`)
+- In `IssueLoginChallengeAsync(string deviceId, CancellationToken ct)`: call `await uow.BeginTransactionAsync(ct)` before adding `AuthChallenge` (storing `deviceId` as `string`) and commit.
+- In `LoginWithDeviceSignatureAsync`: load and lock the `AuthChallenge` by `challengeNonce`, verify `!challenge.Consumed && challenge.ExpiresAt > now && challenge.DeviceId == deviceId`, and call `challenge.MarkConsumed()` inside the transaction.
+- In `RotateRefreshTokenAsync`:
+  - Call `token.MarkUsed(now, nextRawRefresh)` when rotating.
+  - Inside `IsWithinParallelGraceWindow`, return `token.ReplacedByRawToken!` (the raw child token, NOT `child.TokenHash`).
 
-### A. Duplicate Files & Namespace Collisions (`CS0101`, `CS0111`)
-- Previous zip extractions left overlapping files in `src/Banking.Domain/` (e.g., individual entity files alongside combined files like `JournalAndLedger.cs`, `ExternalTransferEntities.cs`, `AuthEntities.cs`).
-- **Action:** Audit every `.cs` file in `src/Banking.Domain` and `src/Banking.Application`. Delete duplicate type definitions so each class, enum, and interface exists in **only one file**.
+### 4. Fix `Banking.Api` Controllers & `Program.cs`
+- In `Program.cs`:
+  - Register `builder.Services.AddSingleton(new ChaosConfiguration());`.
+  - Register `ExternalTransferService` using a factory supplying `settlementAccountId` (`Guid.Parse("44444444-4444-4444-4444-444444444444")`) alongside `IUnitOfWork` and `IRailGatewayClient`.
+  - Call `await DatabaseSeeder.InitializeAndSeedAsync(db);` inside a startup scope before `app.Run()`.
+- In `AuthController.cs`:
+  - Update `ChallengeDto(string DeviceId)`, `LoginDto(string DeviceId, string ChallengeNonce, string SignatureBase64)`, `RefreshDto(string RefreshToken, string DeviceId)`, and `RekeyDeviceDto(string DeviceId, string NewPublicKeyPem, bool SecondaryVerificationProof)` so `Guid.Empty` is never passed on `/refresh` and `Nonce` is passed on `/login`.
+- In `ExternalTransfersController.cs`:
+  - Replace `X-Step-Up-Challenge-Id` with `[FromHeader(Name = "X-Step-Up-Nonce")] string? stepUpNonce`.
+  - When `stepUpNonce` and `stepUpSignature` are supplied on retry, reconstruct the canonical payload (`$"action=EXTERNAL_TRANSFER;beneficiary={body.BeneficiaryIban};amount={body.AmountMinorUnits};currency={body.Currency.ToUpperInvariant()};nonce={stepUpNonce}"`) without dereferencing a null `challenge` variable, and verify/consume inside `ExternalTransferService.InitiateAsync`.
 
-### B. Single Source of Truth for `IUnitOfWork` & Repositories (`CS0246`, `CS1061`)
-- `IUnitOfWork`, `IImmutableRepository<T>`, `IRepository<T>`, and specialized repository interfaces (`IAccountRepository`, `IIdempotencyRepository`, `IExternalTransferRepository`, `IOutboxRepository`, `IRailInboxRepository`, `ITokenFamilyRepository`) MUST live **only** in `Banking.Domain.Common`.
-- Delete any duplicate `IUnitOfWork` or repository interfaces inside `Banking.Application`.
-- Ensure `Banking.Application.csproj` references `..\Banking.Domain\Banking.Domain.csproj`.
+### 5. Complete `tests/Banking.Tests/` & `client-rnw/`
+- Add `ExternalTransferChaosTests.cs` and `DeviceAuthSecurityTests.cs` (plus full double-entry/idempotency tests in `LedgerInvariantTests.cs`) verifying:
+  - Feature 1: Balanced double-entry + fee split + overdraft rejection + idempotency payload conflict.
+  - Feature 2: Timeout transitioning to `UNKNOWN` without auto-reversal, out-of-order `SETTLED` webhook arriving before `ACCEPTED`, duplicate webhook deduplication, and reconciliation break detection.
+  - Feature 3: Parallel `/refresh` within 10s returning the valid raw child token, replay after 10s revoking the `TokenFamily`, `/devices/rekey` incrementing `KeyVersion` and revoking old sessions, and dynamic-linked step-up rejecting tampered amounts.
+- Create `client-rnw/` (React Native + React Native Web TypeScript) with `deviceKeyManager.ts` (WebCrypto ECDSA P-256), `bankingClient.ts` (per-tap `Idempotency-Key`, single-flight `401` refresh queue, and `403 STEP_UP_REQUIRED` retry), `InternalTransferScreen.tsx`, and `StepUpModal.tsx`.
 
-### C. Generic Constraint Mismatch (`CS0311`)
-- Mutable entities (`Account`, `ExternalTransfer`, `UserDevice`, `TokenFamily`, `RefreshToken`, `StepUpChallenge`, `ReconciliationBreak`) do **NOT** implement `IImmutableEntity`.
-- Only append-only entities (`JournalTransaction`, `LedgerEntry`, `OutboxEvent`, `RailInboxEvent`) implement `IImmutableEntity`.
-- Therefore:
-  - `public interface IImmutableRepository<T> where T : class, IImmutableEntity`
-  - `public interface IRepository<T> where T : class` (**DO NOT** inherit from `IImmutableRepository<T>`)
-  - `public interface IImmutableService<T> where T : class, IImmutableEntity`
-  - `public interface IService<T> where T : class` (**DO NOT** inherit from `IImmutableService<T>`)
-
-### D. Constructor & Method Signature Alignment (`CS1729`, `CS7036`, `CS1503`)
-- Standardize `DomainException(string code, string message)` across `Banking.Domain.Common` and all `throw new DomainException(...)` calls in `Banking.Application`.
-- Align `Banking.Application` service calls (`InternalTransferService`, `LedgerQueryService`, `ExternalTransferService`, `ReconciliationService`, `DeviceAuthService`) and `Banking.Infrastructure` repository implementations with the exact entity constructors and `IUnitOfWork` properties in `Banking.Domain`.
-
----
-
-## 2. How Each Feature Works & Must Be Wired
-
-### Feature 1: Double-Entry Ledger & Atomic Idempotent Internal Transfers
-- **Money Type:** All balances/amounts are `long` (`BIGINT`) minor units (`paisa`/`cents`).
-- **Immutability:** `BankDbContext.SaveChangesAsync()` throws `InvalidOperationException` if any `IImmutableEntity` has `EntityState.Modified` or `EntityState.Deleted`.
-- **Deadlock Prevention (`40P01`):** `AccountRepository.LockAccountsInOrderAsync` sorts all participating account IDs (`SenderAccountId`, `ReceiverAccountId`, `FeeAccountId`) ascending and executes `SELECT * FROM accounts WHERE "AccountId" = ANY({sortedIds}) ORDER BY "AccountId" ASC FOR UPDATE` via `FromSqlInterpolated`.
-- **Idempotency:** `IdempotencyRepository.TryClaimAsync` uses `INSERT INTO idempotency_keys ... ON CONFLICT ("IdempotencyKey") DO NOTHING` inside the transfer transaction; concurrent duplicates lock the existing row (`FOR UPDATE`), verify `RequestHash`, and return the cached JSON result.
-
-### Feature 2: External Transfers, Transactional Outbox, Chaos Rail & Reconciliation
-- **Atomic Outbox:** `ExternalTransferService.InitiateTransferAsync` debits `SenderAccountId`, credits `TransitAccountId`, creates `ExternalTransfer(FundsReserved)`, and inserts `OutboxEvent(PENDING)` in one `IUnitOfWork` commit. `OutboxRelayHostedService` polls via `FOR UPDATE SKIP LOCKED`.
-- **Timeout Handling:** On `TimeoutException` from `IRailGatewayClient`, transition `ExternalTransfer` to `Unknown` (never blind-reverse) and set `NextInquiryAt = UtcNow.AddSeconds(5)`.
-- **Out-of-Order & Duplicate Webhooks:** `RailInboxRepository` deduplicates `(RailName, RailEventId)` via `ON CONFLICT DO NOTHING`. `ExternalTransfer` allows monotonic transitions (`FundsReserved -> Settled` when async webhook beats sync `Accepted`) and ignores late `Accepted` events once `Settled`/`Completed`.
-- **Status Inquiry Backoff:** `StatusInquiryHostedService` uses capped exponential backoff with jitter: `Math.Min(600, 5 * Math.Pow(3, attempt)) + Random.Shared.Next(1, 5)` seconds.
-- **Reconciliation:** `ReconciliationService` compares settled internal ledger entries against `ChaosRailSimulator.GetSettlementReportAsync(date)` and logs `ReconciliationBreak` rows (`MissingInternal`, `MissingRail`, `AmountMismatch`) against `SuspenseAccountId`.
-
-### Feature 3: Device-Bound Asymmetric Auth, Rotating Tokens & Step-Up
-- **Zero Redis:** Everything persists in PostgreSQL; access tokens are 5-minute stateless JWTs.
-- **Hardware Login:** `EcdsaJwtCryptoVerifier` verifies ECDSA P-256 signatures (supporting both 64-byte IEEE P1363 mobile format and DER format).
-- **10-Second Refresh Grace Window:** `DeviceAuthService.RefreshAsync` locks `TokenFamily` (`FOR UPDATE`). If `RefreshToken.UsedAt != null`:
-  - Within `<= 10` seconds and `ChildRawToken != null`: return the already-minted child token pair (avoids false logouts on parallel mobile dashboard calls).
-  - After `> 10` seconds: call `family.Revoke(...)` and throw `DomainException("TOKEN_REUSE_DETECTED", ...)`.
-- **Biometric Key Rotation (`POST /api/v1/auth/devices/rekey`):** Increments `UserDevice.KeyVersion`, updates `PublicKeyPem`, and revokes all `TokenFamily` rows for the old `KeyVersion`.
-- **Dynamic Step-Up (`403 STEP_UP_REQUIRED`):** External transfers `> 2,500,000` minor units require `X-Step-Up-Nonce` + `X-Step-Up-Signature` matching `SHA256($"{userId}|{action}|{beneficiaryIban}|{amountMinorUnits}|{currency}|{nonce}")`, consuming `StepUpChallenge` inside the transfer transaction.
-
----
-
-## 3. EF Core Schema Constraints & Idempotent `DatabaseSeeder` (No `init.sql`)
-1. **Configure all constraints in `BankDbContext.OnModelCreating`:**
-   - `accounts`: `HasCheckConstraint("chk_overdraft_non_negative", "\"OverdraftLimit\" >= 0")` and `HasCheckConstraint("chk_available_balance_non_negative", "(\"LedgerBalance\" - \"PendingHolds\" + \"OverdraftLimit\") >= 0")`.
-   - `ledger_entries`: `HasCheckConstraint("chk_ledger_amount_positive", "\"Amount\" > 0")` and index on `(AccountId, CreatedAt)`.
-   - `external_transfers`: `HasCheckConstraint("chk_ext_amount_positive", "\"AmountMinorUnits\" > 0")` and unique indexes on `EndToEndId` and `IdempotencyKey`.
-   - `rail_inbox_events`: composite key `(RailName, RailEventId)`.
-   - `step_up_challenges`: unique index on `Nonce`.
-2. **Create `Banking.Infrastructure/Persistence/DatabaseSeeder.cs` and call it at startup in `Banking.Api/Program.cs`:**
-   - Run `bool createdNow = await db.Database.EnsureCreatedAsync(ct);` (creates DB/tables/constraints if missing; skips if already existing).
-   - Run idempotent PostgreSQL trigger SQL (`CREATE OR REPLACE FUNCTION prevent_ledger_mutation() ... DROP TRIGGER IF EXISTS trg_immutable_ledger_entries ON ledger_entries; CREATE TRIGGER trg_immutable_ledger_entries ...`).
-   - Check `if (!createdNow && await db.Accounts.AnyAsync(ct)) return;` to skip seeding if data already exists; otherwise seed `FeeIncome`, `Transit`, `Suspense`, and demo customer accounts (`Alice`, `Bob`).
-
----
-
-## 4. Supportive Files to Complete
-1. **`Banking.Api`:** Ensure `Program.cs` registers all repositories, services, `ChaosRailSimulator`, `OutboxRelayHostedService`, `StatusInquiryHostedService`, `DomainExceptionMiddleware`, JWT Bearer auth, and invokes `DatabaseSeeder.InitializeAndSeedAsync`. Include `docker-compose.yml` for `postgres:16`.
-2. **`Banking.Tests`:** Ensure xUnit tests cover:
-   - Append-only `LedgerEntry` mutation throwing `InvalidOperationException`.
-   - `InternalTransferService` balanced double-entry & overdraft rejection.
-   - `ExternalTransferService` `Unknown` timeout transition, out-of-order `SETTLED` webhook, and reconciliation break detection.
-   - `DeviceAuthService` 10s parallel refresh grace window, post-10s `TokenFamily` revocation, `/devices/rekey` version bump, and dynamic-linked step-up verification.
-3. **`client-rnw/` (React Native + React Native Web TypeScript):**
-   - `src/security/deviceKeyManager.ts` (WebCrypto / mobile ECDSA P-256 signing).
-   - `src/api/bankingClient.ts` (per-tap `Idempotency-Key` UUID reuse on retry, single-flight `401` refresh promise queue, `403 STEP_UP_REQUIRED` interception).
-   - `src/components/InternalTransferScreen.tsx` & `src/components/StepUpModal.tsx`.
-
----
-
-## 5. Final Acceptance Commands
-Run these commands in the solution root and fix any remaining issues until all pass:
-```bash
-dotnet restore
-dotnet build
-dotnet test
-```
+Run `dotnet build` and `dotnet test` and confirm 0 errors and all tests passing.

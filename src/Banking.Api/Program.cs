@@ -25,13 +25,20 @@ builder.Services.AddScoped<IUnitOfWork, UnitOfWork>();
 // 3. Domain & Application Services
 builder.Services.AddScoped<InternalTransferService>();
 builder.Services.AddScoped<LedgerQueryService>();
-builder.Services.AddScoped<ExternalTransferService>();
 builder.Services.AddScoped<ReconciliationService>();
 builder.Services.AddScoped<DeviceAuthService>();
 
 // 4. Chaos Rail Simulator & Crypto Verifier
+builder.Services.AddSingleton(new ChaosConfiguration());
 builder.Services.AddSingleton<ChaosRailSimulator>();
 builder.Services.AddSingleton<IRailGatewayClient>(sp => sp.GetRequiredService<ChaosRailSimulator>());
+
+builder.Services.AddScoped<ExternalTransferService>(sp =>
+    new ExternalTransferService(
+        sp.GetRequiredService<IUnitOfWork>(),
+        sp.GetRequiredService<ICryptoVerifier>(),
+        sp.GetRequiredService<IRailGatewayClient>(),
+        Guid.Parse("44444444-4444-4444-4444-444444444444")));
 
 var jwtIssuer = builder.Configuration["Jwt:Issuer"]!;
 var jwtAudience = builder.Configuration["Jwt:Audience"]!;
@@ -65,6 +72,12 @@ builder.Services.AddHostedService<OutboxRelayHostedService>();
 builder.Services.AddHostedService<StatusInquiryHostedService>();
 
 var app = builder.Build();
+
+using (var startupScope = app.Services.CreateScope())
+{
+    var db = startupScope.ServiceProvider.GetRequiredService<BankDbContext>();
+    await DatabaseSeeder.InitializeAndSeedAsync(db);
+}
 
 app.UseMiddleware<DomainExceptionMiddleware>();
 

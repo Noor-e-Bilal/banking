@@ -10,4 +10,4 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./src/Banking.Infrastructure/Database/init.sql:/docker-entrypoint-initdb.d/init.sql

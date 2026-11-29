@@ -67,6 +67,8 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.Version).HasColumnName("version").IsConcurrencyToken();
             e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
             e.Ignore(x => x.AvailableBalance);
+            e.HasCheckConstraint("chk_overdraft_non_negative", "overdraft_limit >= 0");
+            e.HasCheckConstraint("chk_available_balance_non_negative", "(ledger_balance - pending_holds + overdraft_limit) >= 0");
         });
 
         b.Entity<JournalTransaction>(e =>
@@ -96,6 +98,7 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.ValueDate).HasColumnName("value_date");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.HasIndex(x => new { x.AccountId, x.CreatedAt });
+            e.HasCheckConstraint("chk_ledger_amount_positive", "amount > 0");
         });
 
         b.Entity<IdempotencyRecord>(e =>
@@ -120,6 +123,8 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.EndToEndId).HasColumnName("end_to_end_id").HasMaxLength(64);
             e.HasIndex(x => x.EndToEndId).IsUnique();
             e.Property(x => x.SenderAccountId).HasColumnName("sender_account_id");
+            e.Property(x => x.TransitAccountId).HasColumnName("transit_account_id");
+            e.Property(x => x.SettlementAccountId).HasColumnName("settlement_account_id");
             e.Property(x => x.BeneficiaryIban).HasColumnName("beneficiary_iban").HasMaxLength(34);
             e.Property(x => x.RailName).HasColumnName("rail_name").HasMaxLength(32);
             e.Property(x => x.AmountMinorUnits).HasColumnName("amount_minor_units");
@@ -132,6 +137,7 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
             e.HasIndex(x => new { x.State, x.NextInquiryAt });
+            e.HasCheckConstraint("chk_ext_amount_positive", "amount_minor_units > 0");
         });
 
         b.Entity<OutboxEvent>(e =>
@@ -147,6 +153,7 @@ public sealed class BankDbContext(DbContextOptions<BankDbContext> options) : DbC
             e.Property(x => x.Attempts).HasColumnName("attempts");
             e.Property(x => x.NextAttemptAt).HasColumnName("next_attempt_at");
             e.Property(x => x.LastError).HasColumnName("last_error");
+            e.Property(x => x.PublishedAt).HasColumnName("processed_at");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.HasIndex(x => new { x.Status, x.NextAttemptAt });
         });

@@ -19,6 +19,7 @@ public sealed class ExternalTransfersController(
         Guid SenderAccountId,
         Guid TransitAccountId,
         Guid SettlementAccountId,
+        Guid FeeAccountId,
         string BeneficiaryIban,
         string RailName,
         long AmountMinorUnits,
@@ -30,7 +31,7 @@ public sealed class ExternalTransfersController(
     [HttpPost]
     public async Task<IActionResult> InitiateExternalTransfer(
         [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
-        [FromHeader(Name = "X-Step-Up-Challenge-Id")] Guid? stepUpChallengeId,
+        [FromHeader(Name = "X-Step-Up-Nonce")] string? stepUpNonce,
         [FromHeader(Name = "X-Step-Up-Signature")] string? stepUpSignature,
         [FromBody] CreateExternalTransferDto body,
         CancellationToken ct)
@@ -39,39 +40,36 @@ public sealed class ExternalTransfersController(
             return BadRequest(new { errorCode = "MISSING_IDEMPOTENCY_KEY", message = "Idempotency-Key header is required." });
 
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub")!);
-        var deviceId = Guid.Parse(User.FindFirstValue("device_id")!);
+        var deviceId = User.FindFirstValue("device_id")
+            ?? throw new DomainException("INVALID_TOKEN", "device_id claim is missing.");
 
         // Dynamic-linked Step-Up enforcement above threshold
-        if (body.AmountMinorUnits >= StepUpThresholdMinorUnits)
+        if (body.AmountMinorUnits >= StepUpThresholdMinorUnits
+            && (string.IsNullOrWhiteSpace(stepUpNonce) || string.IsNullOrWhiteSpace(stepUpSignature)))
         {
-            StepUpChallengeIssue? challenge = null;
-            if (stepUpChallengeId is null || string.IsNullOrWhiteSpace(stepUpSignature))
-            {
-                challenge = await deviceAuthService.CreateStepUpChallengeAsync(
-                    userId, deviceId.ToString(), "EXTERNAL_TRANSFER", body.BeneficiaryIban, body.AmountMinorUnits, body.Currency, ct);
+            var challenge = await deviceAuthService.CreateStepUpChallengeAsync(
+                userId, deviceId.ToString(), "EXTERNAL_TRANSFER", body.BeneficiaryIban, body.AmountMinorUnits, body.Currency, ct);
 
-                throw new StepUpRequiredException(
-                    challenge.ChallengeId, challenge.Nonce, challenge.CanonicalPayload, challenge.ExpiresAt);
-            }
-
-            await deviceAuthService.VerifyAndConsumeStepUpAsync(
-                deviceId.ToString(),
-                challenge!.Nonce,
-                challenge!.CanonicalPayload,
-                stepUpSignature,
-                ct);
+            throw new StepUpRequiredException(
+                challenge.ChallengeId, challenge.Nonce, challenge.CanonicalPayload, challenge.ExpiresAt);
         }
 
-        var result = await externalTransferService.InitiateAsync(new ExternalTransferRequest(
-            idempotencyKey,
-            body.SenderAccountId,
-            body.TransitAccountId,
-            body.SettlementAccountId,
-            body.BeneficiaryIban,
-            body.RailName,
-            body.AmountMinorUnits,
-            body.FeeMinorUnits,
-            body.Currency), ct);
+        var result = await externalTransferService.InitiateAsync(
+            new ExternalTransferRequest(
+                idempotencyKey,
+                body.SenderAccountId,
+                body.TransitAccountId,
+                body.SettlementAccountId,
+                body.FeeAccountId,
+                body.BeneficiaryIban,
+                body.RailName,
+                body.AmountMinorUnits,
+                body.FeeMinorUnits,
+                body.Currency),
+            deviceId.ToString(),
+            stepUpNonce,
+            stepUpSignature,
+            ct);
 
         return Accepted(result);
     }
@@ -80,6 +78,6 @@ public sealed class ExternalTransfersController(
     public async Task<IActionResult> RunReconciliation([FromQuery] Guid suspenseAccountId, CancellationToken ct)
     {
         var breaks = await reconciliationService.RunDailyReconciliationAsync(suspenseAccountId, ct);
-        return Ok(new { breakCount = breaks.Count, breaks });
+        return Ok(new { breaks.Count, items = breaks.ToList() });
     }
 }

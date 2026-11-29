@@ -21,7 +21,7 @@ public interface IUnitOfWork : IAsyncDisposable
 
     // Feature 3
     IUserDeviceRepository Devices { get; }
-    IRepository<AuthChallenge> AuthChallenges { get; }
+    IAuthChallengeRepository AuthChallenges { get; }
     ITokenFamilyRepository TokenFamilies { get; }
     IRefreshTokenRepository RefreshTokens { get; }
     IStepUpChallengeRepository StepUpChallenges { get; }
