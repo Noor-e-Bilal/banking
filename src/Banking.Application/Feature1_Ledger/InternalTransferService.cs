@@ -38,7 +38,7 @@ public sealed class InternalTransferService(IUnitOfWork uow)
         try
         {
             var claimed = await uow.IdempotencyKeys.TryClaimAsync(req.IdempotencyKey, requestHash, ct);
-            if (!claimed)
+            if (!claimed) // if exist in db 
             {
                 var existing = await uow.IdempotencyKeys.GetLockedAsync(req.IdempotencyKey, ct)
                     ?? throw new DomainException("IDEMPOTENCY_CONFLICT", "Unable to retrieve idempotency record.");
