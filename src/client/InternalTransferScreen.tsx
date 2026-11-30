@@ -4,7 +4,7 @@ import { bankingClient, signStepUp, type StepUpChallenge } from './bankingClient
 import { generateDeviceKeyPair } from './deviceKeyManager';
 import { StepUpModal } from './StepUpModal';
 
-const API_BASE = 'http://localhost:5000';
+const API_BASE = process.env.EXPO_PUBLIC_API_BASE_URL ?? 'http://localhost:5000';
 
 type Mode = 'internal' | 'external';
 

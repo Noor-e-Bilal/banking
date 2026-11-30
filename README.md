@@ -2,6 +2,34 @@
 
 This package contains the complete **`Banking.Domain`** project (zero external NuGet dependencies) plus the line-by-line engineering stories, bug root-cause analyses, fixes, and counter-question defenses for all three core banking features.
 
+## 0. Current Repository Layout & Runtime Wiring
+
+```text
+banking/
+├── BankingSolution.sln
+├── index.js                     # Expo entry: registerRootComponent(App)
+├── package.json                 # "banking-client"
+├── app.json                     # Expo app "Banking Client"
+├── src/
+│   ├── Banking.Domain/          # Pure domain models (Features 1-3)
+│   ├── Banking.Application/     # Application services
+│   ├── Banking.Infrastructure/  # EF Core, repositories, seeder, rail, crypto
+│   ├── Banking.Api/             # ASP.NET Core host + controllers + workers
+│   └── client/                  # Expo React Native + React Native Web client
+│       ├── App.tsx
+│       ├── bankingClient.ts
+│       ├── deviceKeyManager.ts
+│       ├── InternalTransferScreen.tsx
+│       └── StepUpModal.tsx
+└── tests/Banking.Tests/
+```
+
+**Runtime wiring**
+- **Schema & seed:** `Banking.Infrastructure/Persistence/DatabaseSeeder.InitializeAndSeedAsync` uses pure EF Core (`EnsureCreatedAsync`), installs the append-only ledger trigger, and idempotently seeds the system accounts. There is no `db/init.sql`; the root `docker-compose.yml` mounts `src/Banking.Infrastructure/Database/init.sql` for first-run container parity only.
+- **CORS:** `Program.cs` registers `ClientWebPolicy` for `http://localhost:8081` (Metro), `http://localhost:19006` (Expo web), and `http://localhost:3000`, with `AllowAnyHeader()` (including `Idempotency-Key`, `X-Step-Up-Nonce`, `X-Step-Up-Signature`, `Authorization`) and `AllowAnyMethod()`, applied before authentication.
+- **Rail webhooks:** `POST /api/v1/webhooks/rail` requires an `X-Rail-Signature` HMAC-SHA256 header over the raw JSON body, validated against `RailWebhookSecret`; missing or invalid signatures return `401 Unauthorized`.
+- **Client API base:** defaults to `http://localhost:5000`, overridable with `EXPO_PUBLIC_API_BASE_URL`.
+
 ---
 
 ## 1. Repository & Project Structure (`Banking.Domain`)

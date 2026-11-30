@@ -1,4 +1,4 @@
-Perform a complete, single-pass fix across the solution to resolve all 10 identified runtime/logic bugs, configure EF Core constraints + idempotent startup seeding, add full xUnit test coverage for all 3 features, and generate the React Native / React Native Web client (`client-rnw/`).
+Perform a complete, single-pass fix across the solution to resolve all 10 identified runtime/logic bugs, configure EF Core constraints + idempotent startup seeding, add full xUnit test coverage for all 3 features, and generate the React Native / React Native Web client (`src/client/`).
 
 ### 1. Fix `Banking.Domain` & `Banking.Infrastructure` Persistence
 - In `src/Banking.Domain/Feature3_DeviceAuth/DeviceAuthEntities.cs`:
@@ -36,6 +36,7 @@ Perform a complete, single-pass fix across the solution to resolve all 10 identi
 ### 4. Fix `Banking.Api` Controllers & `Program.cs`
 - In `Program.cs`:
   - Register `builder.Services.AddSingleton(new ChaosConfiguration());`.
+  - Register a `ClientWebPolicy` CORS policy for the local Expo / React Native Web origins (`http://localhost:8081`, `http://localhost:19006`, `http://localhost:3000`) with `AllowAnyHeader()` / `AllowAnyMethod()`, and call `app.UseCors("ClientWebPolicy")` before `UseAuthentication()`.
   - Register `ExternalTransferService` using a factory supplying `settlementAccountId` (`Guid.Parse("44444444-4444-4444-4444-444444444444")`) alongside `IUnitOfWork` and `IRailGatewayClient`.
   - Call `await DatabaseSeeder.InitializeAndSeedAsync(db);` inside a startup scope before `app.Run()`.
 - In `AuthController.cs`:
@@ -43,12 +44,14 @@ Perform a complete, single-pass fix across the solution to resolve all 10 identi
 - In `ExternalTransfersController.cs`:
   - Replace `X-Step-Up-Challenge-Id` with `[FromHeader(Name = "X-Step-Up-Nonce")] string? stepUpNonce`.
   - When `stepUpNonce` and `stepUpSignature` are supplied on retry, reconstruct the canonical payload (`$"action=EXTERNAL_TRANSFER;beneficiary={body.BeneficiaryIban};amount={body.AmountMinorUnits};currency={body.Currency.ToUpperInvariant()};nonce={stepUpNonce}"`) without dereferencing a null `challenge` variable, and verify/consume inside `ExternalTransferService.InitiateAsync`.
+- In `RailWebhooksController.cs`:
+  - Read the raw request body, validate the `X-Rail-Signature` HMAC-SHA256 header against the `RailWebhookSecret` setting, and return `401 Unauthorized` when missing or invalid.
 
-### 5. Complete `tests/Banking.Tests/` & `client-rnw/`
+### 5. Complete `tests/Banking.Tests/` & `src/client/`
 - Add `ExternalTransferChaosTests.cs` and `DeviceAuthSecurityTests.cs` (plus full double-entry/idempotency tests in `LedgerInvariantTests.cs`) verifying:
   - Feature 1: Balanced double-entry + fee split + overdraft rejection + idempotency payload conflict.
-  - Feature 2: Timeout transitioning to `UNKNOWN` without auto-reversal, out-of-order `SETTLED` webhook arriving before `ACCEPTED`, duplicate webhook deduplication, and reconciliation break detection.
+  - Feature 2: Timeout transitioning to `UNKNOWN` without auto-reversal, out-of-order `SETTLED` webhook arriving before `ACCEPTED`, duplicate webhook deduplication, reconciliation break detection, and HMAC-SHA256 webhook signature validation.
   - Feature 3: Parallel `/refresh` within 10s returning the valid raw child token, replay after 10s revoking the `TokenFamily`, `/devices/rekey` incrementing `KeyVersion` and revoking old sessions, and dynamic-linked step-up rejecting tampered amounts.
-- Create `client-rnw/` (React Native + React Native Web TypeScript) with `deviceKeyManager.ts` (WebCrypto ECDSA P-256), `bankingClient.ts` (per-tap `Idempotency-Key`, single-flight `401` refresh queue, and `403 STEP_UP_REQUIRED` retry), `InternalTransferScreen.tsx`, and `StepUpModal.tsx`.
+- Create `src/client/` (Expo React Native + React Native Web TypeScript; entry `index.js` at repo root) with `deviceKeyManager.ts` (WebCrypto ECDSA P-256), `bankingClient.ts` (per-tap `Idempotency-Key`, single-flight `401` refresh queue, and `403 STEP_UP_REQUIRED` retry), `InternalTransferScreen.tsx`, and `StepUpModal.tsx`.
 
 Run `dotnet build` and `dotnet test` and confirm 0 errors and all tests passing.

@@ -1,7 +1,7 @@
 {
   "expo": {
-    "name": "Banking Client RNW",
-    "slug": "banking-client-rnw",
+    "name": "Banking Client",
+    "slug": "banking-client",
     "version": "1.0.0",
     "platforms": ["ios", "android", "web"]
   }
