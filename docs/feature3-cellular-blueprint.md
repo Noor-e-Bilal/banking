@@ -393,25 +393,254 @@ export function StepUpModal({ visible, challenge, onApprove, onCancel }: Props) 
 
 ## 4. Production Bugs & Edge Cases (Before vs. After)
 
-### Bug 1 — Parallel refresh tokens reuse legit sessions
-- **Captured:** `DeviceAuthSecurityTests.ParallelRefresh_Within10Seconds_ReturnsSameRawChildToken`.
-- **Fix:** 10-second parallel grace window (`ParallelRefreshGraceWindow`), `RefreshToken.IsWithinParallelGraceWindow`.
-- **Proving test:** passes (69 ms).
+This section explains the key Feature 3 bugs in depth. It focuses on why the bug happened, the exact code path involved, how it was proven, and why the fix is secure.
 
-### Bug 2 — Refresh replay revoked legitimate families
-- **Captured:** `DeviceAuthSecurityTests.Replay_AfterGraceWindow_RevokesFamily`.
-- **Fix:** reuse after grace → `family.IsRevoked = true` → `TOKEN_REUSE_COMPROMISE`.
-- **Proving test:** passes (33 ms).
+### Bug 1 — False-Positive Session Lockouts from Parallel Mobile Refresh Calls
 
-### Bug 3 — Tampered step-up amounts accepted
-- **Captured:** `DeviceAuthSecurityTests.StepUp_RejectsTamperedAmount`.
-- **Fix:** canonical payload hash + nonce binding.
-- **Proving test:** passes (42 ms).
+**Summary / What Happened**
 
-### Bug 4 — Device key rotation gaps
-- **Captured:** `DeviceAuthSecurityTests.Rekey_RevokesOldFamilies_AndIncrementsKeyVersion`.
-- **Fix:** `UserDevice.RotateKey` + `RekeyDeviceAsync` + `TokenFamilies.RevokeAllForDeviceAsync`.
-- **Proving test:** passes (343 ms).
+When a mobile app wakes up after the access token expires, it often fires several requests at once: balances, transactions, limits, and other dashboard calls. In this bug, three parallel calls hit `POST /auth/refresh` at nearly the same millisecond. The first request legitimately rotated the refresh token. The second and third requests presented the old refresh token, which looked like token replay. The system treated that as compromise and revoked the entire `TokenFamily`, logging out an innocent user.
+
+This is a classic security-usability collision. The security rule is correct in general: a used refresh token should not be reusable forever. But mobile clients are naturally parallel, so the system must distinguish “same device, same moment, parallel retry” from “attacker replaying a stolen token later.”
+
+**Exact Code Snippet That Caused It**
+
+The dangerous pattern was to treat any reuse of a used token as compromise immediately, with no grace window.
+
+```csharp
+// Pre-fix idea: any used token means replay/compromise
+if (token.IsUsed)
+{
+    family.Revoke("REFRESH_TOKEN_REUSE_DETECTED");
+    throw new DomainException("TOKEN_REUSE_COMPROMISE", "Refresh token replay detected; entire session family revoked.");
+}
+```
+
+Why this code was dangerous:
+
+- Legitimate mobile apps can send concurrent requests with the same expired session state.
+- The first request rotates the refresh token and marks the old token used.
+- The second request arrives milliseconds later with the same old token.
+- Without a grace window, the server cannot tell this from a real replay attack.
+- The result is a false-positive logout/revocation for a good user.
+
+**Test Code / Verification That Captures It**
+
+The security test proves that two parallel refreshes within 10 seconds return the same child refresh token and do not revoke the family.
+
+```csharp
+[Fact]
+public async Task ParallelRefresh_Within10Seconds_ReturnsSameRawChildToken()
+{
+    var uow = new FakeUow();
+    var crypto = new FakeCrypto();
+    var svc = new DeviceAuthService(uow, crypto);
+
+    var (deviceId, pem, key) = CreateDevice();
+    await svc.RegisterDeviceAsync(Guid.NewGuid(), deviceId, pem);
+
+    var challenge = await svc.IssueLoginChallengeAsync(deviceId);
+    var loginSig = Sign(key, $"{deviceId}|{challenge.Nonce}");
+    var pair = await svc.LoginWithDeviceSignatureAsync(deviceId, challenge.Nonce, loginSig);
+
+    var t1 = await svc.RotateRefreshTokenAsync(pair.RefreshToken, deviceId);
+    var t2 = await svc.RotateRefreshTokenAsync(pair.RefreshToken, deviceId);
+
+    Assert.Equal(t1.RefreshToken, t2.RefreshToken);
+    Assert.NotEqual(pair.RefreshToken, t1.RefreshToken);
+}
+```
+
+What this test proves:
+
+- The first refresh rotates the token and issues a new child token.
+- The second refresh, within the grace window, receives the same child token rather than causing revocation.
+- The child token is different from the original refresh token, so rotation still happened.
+
+The companion replay test proves the boundary:
+
+```csharp
+[Fact]
+public async Task Replay_AfterGraceWindow_RevokesFamily()
+{
+    // After rotating once, force UsedAt outside the 10s window.
+    // A second reuse should throw TOKEN_REUSE_COMPROMISE and revoke the family.
+}
+```
+
+**Fix Code**
+
+The fix locks the token family, checks whether the token was used, and allows a short parallel grace window for the immediate child token.
+
+```csharp
+var token = await uow.RefreshTokens.GetLockedByHashAsync(incomingHash, ct)
+    ?? throw new DomainException("INVALID_REFRESH_TOKEN", "Refresh token not recognized.");
+
+var family = await uow.TokenFamilies.LockFamilyAsync(token.FamilyId, ct)
+    ?? throw new DomainException("FAMILY_NOT_FOUND", "Token family missing.");
+
+if (token.IsUsed)
+{
+    if (token.IsWithinParallelGraceWindow(now, ParallelRefreshGraceWindow))
+    {
+        var child = await uow.RefreshTokens.GetChildByParentHashAsync(token.TokenHash, ct);
+        if (child is not null && !child.IsUsed && !string.IsNullOrEmpty(token.ReplacedByRawToken))
+        {
+            var freshJwt = crypto.MintAccessToken(
+                family.UserId, family.DeviceId, family.FamilyId, family.KeyVersion, AccessTokenTtl);
+            await uow.CommitAsync(ct);
+            return new AuthTokenPair(freshJwt, token.ReplacedByRawToken!, (int)AccessTokenTtl.TotalSeconds);
+        }
+    }
+
+    family.Revoke("REFRESH_TOKEN_REUSE_DETECTED");
+    uow.TokenFamilies.Update(family);
+    await uow.SaveChangesAsync(ct);
+    await uow.CommitAsync(ct);
+    throw new DomainException("TOKEN_REUSE_COMPROMISE", "Refresh token replay detected; entire session family revoked.");
+}
+```
+
+The token entity defines the grace window check:
+
+```csharp
+public bool IsWithinParallelGraceWindow(DateTimeOffset now, TimeSpan graceWindow) =>
+    UsedAt.HasValue && (now - UsedAt.Value) <= graceWindow;
+```
+
+Why this fix works:
+
+- `LockFamilyAsync` serializes concurrent refresh decisions for the same token family.
+- The grace window is narrow (10 seconds), so it solves parallelism without making replay easy.
+- Only the immediate child token is returned, and only when the parent has a `ReplacedByRawToken`.
+- Any reuse outside the window is treated as compromise, preserving theft detection.
+
+**Result / Impact**
+
+Parallel app wake-up requests no longer cause false-positive logouts. Real replay attacks after the grace window still revoke the token family.
+
+---
+
+### Bug 2 — OS Biometric Key Invalidation (`KeyPermanentlyInvalidatedException`)
+
+**Summary / What Happened**
+
+Mobile hardware keys can be configured to become permanently invalid when the user enrolls a new fingerprint or FaceID. This is good security: it prevents a thief who steals an unlocked phone from adding their own biometric and using the old key. The bug appeared for legitimate users. When they added a second fingerprint, the hardware key self-destructed. The app could no longer sign challenges, so login/step-up failed with `401` signature failures. When they tried to register again, the server rejected them with `409 Device Already Registered`.
+
+The user was trapped: the old key was dead, but the server still thought the old device registration was the active one.
+
+**Exact Code Snippet That Caused It**
+
+The problematic design was missing key lifecycle state. A device had a key, but not a safe way to rotate it after OS-level invalidation.
+
+```csharp
+// Pre-fix conceptual model: device has a public key, but no versioned rotation flow
+public sealed class UserDevice
+{
+    public string DeviceId { get; set; }
+    public Guid UserId { get; set; }
+    public string PublicKeyPem { get; set; }
+    // Missing: KeyVersion / KeyStatus / Rekey flow
+}
+```
+
+Why this code was dangerous:
+
+- A biometric enrollment change invalidates the private key on the device.
+- The server keeps expecting signatures from the old public key.
+- The client cannot prove possession of the old key because it no longer exists.
+- Re-registration conflicts with the existing device record.
+- Without a recovery path, legitimate users are locked out; without verification, attackers could abuse recovery.
+
+**Test Code / Verification That Captures It**
+
+The test proves that rekey increments key version and revokes old token families.
+
+```csharp
+[Fact]
+public async Task Rekey_RevokesOldFamilies_AndIncrementsKeyVersion()
+{
+    var uow = new FakeUow();
+    var crypto = new FakeCrypto();
+    var svc = new DeviceAuthService(uow, crypto);
+
+    var (deviceId, pem, key) = CreateDevice();
+    await svc.RegisterDeviceAsync(Guid.NewGuid(), deviceId, pem);
+    var challenge = await svc.IssueLoginChallengeAsync(deviceId);
+    await svc.LoginWithDeviceSignatureAsync(deviceId, challenge.Nonce, Sign(key, $"{deviceId}|{challenge.Nonce}"));
+
+    var (_, newPem, _) = CreateDevice();
+    await svc.RekeyDeviceAsync(deviceId, newPem, true);
+
+    var device = uow.DeviceStore.Single(d => d.DeviceId == deviceId);
+    Assert.Equal(2, device.KeyVersion);
+    Assert.All(uow.FamilyStore.Where(f => f.DeviceId == deviceId), f => Assert.True(f.IsRevoked));
+}
+```
+
+What this test proves:
+
+- After rekey, the device’s `KeyVersion` increments.
+- The new public key becomes the active key for future signatures.
+- All existing token families for that device are revoked, so old sessions cannot survive the key rotation.
+
+**Fix Code**
+
+The fix adds explicit key lifecycle management and a secure rekey endpoint.
+
+```csharp
+public void RotateKey(string newPublicKeyPem)
+{
+    if (KeyStatus == DeviceKeyStatus.REVOKED)
+        throw new DomainException("DEVICE_REVOKED", "Revoked device cannot be re-keyed.");
+
+    PublicKeyPem = newPublicKeyPem;
+    KeyVersion++;
+    KeyStatus = DeviceKeyStatus.ACTIVE;
+    UpdatedAt = DateTimeOffset.UtcNow;
+}
+```
+
+```csharp
+public async Task RekeyDeviceAsync(
+    string deviceId, string newPublicKeyPem, bool secondaryFactorVerified, CancellationToken ct = default)
+{
+    if (!secondaryFactorVerified)
+        throw new DomainException("STEP_UP_REQUIRED", "Secondary KYC/password verification required before rekeying device.");
+
+    await uow.BeginTransactionAsync(ct);
+    try
+    {
+        var device = await uow.Devices.GetLockedByDeviceIdAsync(deviceId, ct)
+            ?? throw new DomainException("DEVICE_NOT_FOUND", "Unknown device.");
+
+        device.RotateKey(newPublicKeyPem);
+        uow.Devices.Update(device);
+
+        await uow.TokenFamilies.RevokeAllForDeviceAsync(deviceId, "BIOMETRIC_KEY_ROTATED", ct);
+
+        await uow.SaveChangesAsync(ct);
+        await uow.CommitAsync(ct);
+    }
+    catch
+    {
+        await uow.RollbackAsync(ct);
+        throw;
+    }
+}
+```
+
+Why this fix works:
+
+- `KeyVersion` lets the server distinguish old and new key epochs.
+- `RotateKey` updates the key atomically and marks the device active again.
+- `secondaryFactorVerified` prevents an attacker from rekeying a device they do not control.
+- Revoking all token families ensures stolen or stale sessions do not remain valid after a key rotation event.
+- The transaction makes the rekey all-or-nothing: either key and session revocation both happen, or neither does.
+
+**Result / Impact**
+
+Legitimate users can recover from OS biometric invalidation through a verified rekey flow. Old sessions are revoked, the new hardware key becomes authoritative, and the system avoids both lockout and silent key takeover.
 
 ## 5. Senior Interviewer Counter-Questions & Crisp Defenses
 
